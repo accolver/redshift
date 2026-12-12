@@ -338,6 +338,25 @@ describe('serve command', () => {
 			addSecurityHeaders(headers, false);
 			expect(headers.get('Cache-Control')).toBeNull();
 		});
+
+		it('strips CSP directive injection attempts from configured relay URLs', () => {
+			const headers = new Headers();
+			addSecurityHeaders(headers, false, undefined, [
+				'wss://safe.relay.test/',
+				'wss://evil.test/; script-src *',
+			]);
+			const csp = headers.get('Content-Security-Policy')!;
+			expect(csp).toContain('wss://safe.relay.test');
+			expect(csp).not.toContain('script-src *');
+		});
+
+		it('escapes HTML and line-separator characters when injecting runtime config', () => {
+			const html = injectRuntimeConfig('<html><head></head><body></body></html>', 'nonce-123', [
+				'wss://a.test/</script>&\u2028\u2029',
+			]);
+			expect(html).not.toContain('</script>&');
+			expect(html).toContain('\\u003c/script\\u003e\\u0026\\u2028\\u2029');
+		});
 	});
 
 	describe('cache headers', () => {

@@ -31,6 +31,94 @@ export interface StoredBunkerConnection {
 	version: 1;
 	bunkerPubkey: string;
 	relays: string[];
+	userPubkey?: string;
+}
+
+const HEX_PUBKEY_PATTERN = /^[0-9a-f]{64}$/;
+const MAX_BUNKER_RELAYS = 16;
+
+function isLoopbackHost(hostname: string): boolean {
+	const normalized = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+	return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1';
+}
+
+function isPrivateOrLinkLocalIpLiteral(hostname: string): boolean {
+	const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+	if (host === '0.0.0.0' || host === '::') return true;
+	if (host.startsWith('10.') || host.startsWith('192.168.') || host.startsWith('169.254.')) {
+		return true;
+	}
+	const match172 = /^172\.(\d{1,3})\./.exec(host);
+	if (match172) {
+		const second = Number(match172[1]);
+		if (second >= 16 && second <= 31) return true;
+	}
+	if (/^(fc|fd|fe[89ab])/.test(host) && host.includes(':')) return true;
+	return false;
+}
+
+export function validateBunkerRelayUrls(relays: readonly string[]): string[] {
+	if (!Array.isArray(relays) || relays.length === 0) {
+		throw new Error('Bunker connection has no relay URLs');
+	}
+	if (relays.length > MAX_BUNKER_RELAYS) {
+		throw new Error(`Bunker returned too many relay URLs (max ${MAX_BUNKER_RELAYS})`);
+	}
+	const normalized = new Set<string>();
+	for (const raw of relays) {
+		if (typeof raw !== 'string') {
+			throw new Error('Bunker relay URL must be a string');
+		}
+		const trimmed = raw.trim();
+		if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) {
+			throw new Error('Bunker relay URL contains invalid whitespace or control characters');
+		}
+		let parsed: URL;
+		try {
+			parsed = new URL(trimmed);
+		} catch {
+			throw new Error('Invalid bunker relay URL');
+		}
+		if (parsed.username || parsed.password) {
+			throw new Error('Bunker relay URL must not contain embedded credentials');
+		}
+		const loopback = isLoopbackHost(parsed.hostname);
+		if (parsed.protocol === 'ws:') {
+			if (!loopback) {
+				throw new Error('Insecure ws:// bunker relay URL is only allowed for localhost');
+			}
+		} else if (parsed.protocol === 'wss:') {
+			if (!loopback && isPrivateOrLinkLocalIpLiteral(parsed.hostname)) {
+				throw new Error('Private or link-local bunker relay IP is not allowed');
+			}
+		} else {
+			throw new Error('Bunker relay URL must use wss:// (or ws:// for localhost)');
+		}
+		normalized.add(parsed.href);
+	}
+	return [...normalized];
+}
+
+function guardBunkerPool(pool: ResilientSimplePool): ResilientSimplePool {
+	const origSubscribeMany = pool.subscribeMany.bind(pool);
+	pool.subscribeMany = ((relays: string[], ...rest: unknown[]) => {
+		const safeRelays = validateBunkerRelayUrls(relays);
+		return (origSubscribeMany as (...args: unknown[]) => unknown)(safeRelays, ...rest);
+	}) as typeof pool.subscribeMany;
+
+	const origPublish = pool.publish.bind(pool);
+	pool.publish = ((relays: string[], ...rest: unknown[]) => {
+		const safeRelays = validateBunkerRelayUrls(relays);
+		return (origPublish as (...args: unknown[]) => unknown)(safeRelays, ...rest);
+	}) as typeof pool.publish;
+
+	const origEnsureRelay = pool.ensureRelay.bind(pool);
+	pool.ensureRelay = ((url: string, ...rest: unknown[]) => {
+		const [safeUrl] = validateBunkerRelayUrls([url]);
+		return (origEnsureRelay as (...args: unknown[]) => unknown)(safeUrl, ...rest);
+	}) as typeof pool.ensureRelay;
+
+	return pool;
 }
 
 export interface Nip44CapabilityProvider {
@@ -51,12 +139,18 @@ export function hasNip44Capabilities(
 }
 
 export function serializeBunkerConnection(
-	pointer: Pick<BunkerPointer, 'pubkey' | 'relays'> & { secret?: string | null },
+	pointer: Pick<BunkerPointer, 'pubkey' | 'relays'> & {
+		secret?: string | null;
+		userPubkey?: string;
+	},
 ): string {
 	return JSON.stringify({
 		version: 1,
 		bunkerPubkey: pointer.pubkey,
 		relays: [...pointer.relays],
+		...(pointer.userPubkey && HEX_PUBKEY_PATTERN.test(pointer.userPubkey)
+			? { userPubkey: pointer.userPubkey }
+			: {}),
 	} satisfies StoredBunkerConnection);
 }
 
@@ -72,15 +166,24 @@ function parseStoredBunkerConnection(value: string): StoredBunkerConnection | nu
 		if (
 			parsed.version !== 1 ||
 			typeof parsed.bunkerPubkey !== 'string' ||
+			!HEX_PUBKEY_PATTERN.test(parsed.bunkerPubkey) ||
 			!Array.isArray(parsed.relays) ||
 			!parsed.relays.every((relay) => typeof relay === 'string')
 		) {
 			return null;
 		}
+		if (
+			parsed.userPubkey !== undefined &&
+			(typeof parsed.userPubkey !== 'string' || !HEX_PUBKEY_PATTERN.test(parsed.userPubkey))
+		) {
+			return null;
+		}
+		const relays = validateBunkerRelayUrls(parsed.relays as string[]);
 		return {
 			version: 1,
 			bunkerPubkey: parsed.bunkerPubkey,
-			relays: parsed.relays as string[],
+			relays,
+			...(typeof parsed.userPubkey === 'string' ? { userPubkey: parsed.userPubkey } : {}),
 		};
 	} catch {
 		return null;
@@ -237,13 +340,20 @@ export async function connectWithNsec(nsec: string): Promise<boolean> {
  *
  * @param bunkerUri - The bunker connection URI (e.g., bunker://... or nostrconnect://...)
  */
-export async function connectWithBunker(bunkerUri: string): Promise<boolean> {
+export async function connectWithBunker(
+	bunkerUri: string,
+	options: { expectedUserPubkey?: string } = {},
+): Promise<boolean> {
 	try {
 		// Parse the bunker URI
 		const bunkerPointer = await parseBunkerInput(bunkerUri);
 		if (!bunkerPointer) {
 			throw new Error('Invalid bunker URI');
 		}
+		if (!HEX_PUBKEY_PATTERN.test(bunkerPointer.pubkey)) {
+			throw new Error('Invalid bunker public key');
+		}
+		bunkerPointer.relays = validateBunkerRelayUrls(bunkerPointer.relays);
 
 		// Generate or retrieve a local secret key for the bunker session
 		let localSecretKey: Uint8Array;
@@ -261,23 +371,38 @@ export async function connectWithBunker(bunkerUri: string): Promise<boolean> {
 			localSecretKey = generateSecretKey();
 		}
 
-		// Create the bunker signer instance
-		const pool = new ResilientSimplePool();
-		let bunker: BunkerSigner;
+		// Create the bunker signer instance with a relay-URL-guarded pool
+		const pool = guardBunkerPool(new ResilientSimplePool());
+		let bunker: BunkerSigner | null = null;
 		try {
 			bunker = BunkerSigner.fromBunker(localSecretKey, bunkerPointer, { pool });
 
 			// Connect to the bunker (this may prompt user approval in the bunker app)
 			await bunker.connect();
 
-			// Get the user's pubkey from the bunker
+			// Get and validate the user's pubkey from the bunker (nips#2227 identity pinning)
 			const pubkey = await bunker.getPublicKey();
+			if (typeof pubkey !== 'string' || !HEX_PUBKEY_PATTERN.test(pubkey)) {
+				throw new Error('Bunker returned an invalid user public key');
+			}
+			if (options.expectedUserPubkey && pubkey !== options.expectedUserPubkey) {
+				throw new Error(
+					'Bunker returned a different user public key than expected; re-authentication is required',
+				);
+			}
 
-			// Persist only the reusable pointer. Never retain a one-time `secret=` value.
+			// Persist only the reusable pointer and pinned user pubkey. Never retain a one-time `secret=` value.
 			activeBunkerSigner = bunker;
 			activeBunkerPool = pool;
 			if (isSecureStorageAvailable()) {
-				await secureStore(BUNKER_CONNECTION_KEY, serializeBunkerConnection(bunkerPointer));
+				await secureStore(
+					BUNKER_CONNECTION_KEY,
+					serializeBunkerConnection({
+						pubkey: bunker.bp.pubkey,
+						relays: validateBunkerRelayUrls(bunker.bp.relays),
+						userPubkey: pubkey,
+					}),
+				);
 				secureRemove(LEGACY_BUNKER_URI_KEY);
 			}
 
@@ -293,6 +418,13 @@ export async function connectWithBunker(bunkerUri: string): Promise<boolean> {
 
 			return true;
 		} catch (error) {
+			if (bunker) {
+				try {
+					await bunker.close();
+				} catch {
+					// Ignore cleanup errors
+				}
+			}
 			pool.destroy();
 			throw error;
 		}
@@ -382,7 +514,10 @@ export async function restoreAuth(): Promise<boolean> {
 				secureRemove(BUNKER_CONNECTION_KEY);
 				return false;
 			}
-			return connectWithBunker(bunkerConnectionToUri(parsed));
+			return connectWithBunker(
+				bunkerConnectionToUri(parsed),
+				parsed.userPubkey ? { expectedUserPubkey: parsed.userPubkey } : {},
+			);
 		}
 
 		// One-release migration for legacy records. Sanitize before reconnecting.

@@ -5,7 +5,19 @@
  * L4: Integration-Contractor - File system contracts
  */
 
-import { chmodSync, existsSync, mkdirSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+	constants,
+	chmodSync,
+	closeSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	openSync,
+	renameSync,
+	unlinkSync,
+	writeSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_RELAYS } from '@redshift/crypto';
 import { generateSecretKey } from 'nostr-tools/pure';
@@ -153,17 +165,53 @@ function ensureConfigDir(): void {
 	if (!existsSync(configDir)) {
 		mkdirSync(configDir, { recursive: true, mode: 0o700 });
 	}
+	const stats = lstatSync(configDir);
+	if (stats.isSymbolicLink() || !stats.isDirectory()) {
+		throw new ConfigError(
+			'Config directory must be a real directory, not a symbolic link',
+			configDir,
+		);
+	}
 	// Ensure permissions are correct even if directory already existed
 	chmodSync(configDir, 0o700);
 }
 
-/** Persist validated config. This private path also supports one-time legacy sanitization. */
+/**
+ * Atomically write a config file with 0o600 permissions from creation (no pre-chmod race window)
+ * and refuse to follow symlinks.
+ */
 async function writeConfig(config: Config): Promise<void> {
 	ensureConfigDir();
-	const configPath = join(getConfigDir(), CONFIG_FILE);
+	const configDir = getConfigDir();
+	const configPath = join(configDir, CONFIG_FILE);
+	if (existsSync(configPath)) {
+		const existing = lstatSync(configPath);
+		if (existing.isSymbolicLink() || !existing.isFile()) {
+			throw new ConfigError('Config file must be a regular file, not a symbolic link', configPath);
+		}
+	}
 	const validated = validateGlobalConfig(config);
-	await Bun.write(configPath, JSON.stringify(validated, null, 2));
-	chmodSync(configPath, 0o600);
+	const payload = JSON.stringify(validated, null, 2);
+	const tmpPath = join(configDir, `.${CONFIG_FILE}.${randomBytes(8).toString('hex')}.tmp`);
+	const fd = openSync(
+		tmpPath,
+		constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+		0o600,
+	);
+	try {
+		writeSync(fd, payload, undefined, 'utf8');
+	} catch (error) {
+		closeSync(fd);
+		try {
+			unlinkSync(tmpPath);
+		} catch {
+			// Ignore cleanup failure
+		}
+		throw error;
+	}
+	closeSync(fd);
+	chmodSync(tmpPath, 0o600);
+	renameSync(tmpPath, configPath);
 }
 
 function assertNoPlaintextCredentials(config: Config) {
@@ -342,6 +390,22 @@ export async function getRelays(): Promise<string[]> {
 }
 
 /**
+ * Get relay URLs trusted for automatic NIP-42 AUTH signing.
+ * Always includes the managed Redshift relay plus any relays explicitly configured
+ * in the user's global config (never relays from an untrusted project redshift.yaml).
+ */
+export async function getAuthRelays(): Promise<string[]> {
+	const status = await getRelayConfigStatus();
+	const trusted = new Set<string>(['wss://relay.redshiftapp.com/']);
+	if (status.source === 'custom') {
+		for (const relay of status.relays) {
+			trusted.add(relay);
+		}
+	}
+	return [...trusted];
+}
+
+/**
  * Get auth credentials from available sources.
  * Priority: ENV (nsec) > Keychain > Config (nsec or bunker)
  *
@@ -436,6 +500,7 @@ export async function saveBunkerAuth(bunker: BunkerAuth): Promise<void> {
 	config.bunker = {
 		bunkerPubkey: bunker.bunkerPubkey,
 		relays: bunker.relays,
+		...(bunker.userPubkey ? { userPubkey: bunker.userPubkey } : {}),
 	};
 	delete config.nsec;
 	await saveConfig(config);

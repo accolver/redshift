@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'bun:test';
-import { HISTORY_LIMITS, RelayObservationBudget, type NostrEvent } from '../src/index';
+import {
+	HISTORY_LIMITS,
+	type NostrEvent,
+	PerRelayObservationBudget,
+	RelayObservationBudget,
+	RelayObservationLimitError,
+} from '../src/index';
 
 const event: NostrEvent = {
 	id: 'a'.repeat(64),
@@ -33,5 +39,38 @@ describe('local relay observation budget', () => {
 			'bound',
 		);
 		expect(() => budget.accept(event)).toThrow('bound');
+	});
+
+	it('quarantines a single flooded relay while keeping healthy relays active', () => {
+		const perRelay = new PerRelayObservationBudget(['wss://flood.test/', 'wss://healthy.test/']);
+		const oversizedContent = 'x'.repeat(3 * 1024 * 1024);
+		const floodRes = perRelay.acceptFromRelay('wss://flood.test/', {
+			...event,
+			id: '1'.repeat(64),
+			content: oversizedContent,
+		});
+		expect(floodRes.accepted).toBe(false);
+		expect(floodRes.quarantined).toBe(true);
+		expect(perRelay.isQuarantined('wss://flood.test/')).toBe(true);
+		expect(perRelay.allQuarantined()).toBe(false);
+
+		const healthyRes = perRelay.acceptFromRelay('wss://healthy.test/', event);
+		expect(healthyRes.accepted).toBe(true);
+		expect(healthyRes.quarantined).toBe(false);
+		// Cross-relay dedupe does not accept the same ID twice
+		expect(perRelay.acceptFromRelay('wss://healthy.test/', event).accepted).toBe(false);
+	});
+
+	it('fails closed with RelayObservationLimitError once every configured relay is quarantined', () => {
+		const perRelay = new PerRelayObservationBudget(['wss://only.test/']);
+		const oversizedContent = 'x'.repeat(3 * 1024 * 1024);
+		expect(() =>
+			perRelay.acceptFromRelay('wss://only.test/', {
+				...event,
+				id: '2'.repeat(64),
+				content: oversizedContent,
+			}),
+		).toThrow(RelayObservationLimitError);
+		expect(perRelay.allQuarantined()).toBe(true);
 	});
 });

@@ -1,13 +1,13 @@
+import { readBackupArchive, writeBackupArchive } from '../lib/backup';
+import { getAuthRelays, getRelays } from '../lib/config';
 import {
-	decryptBackup,
-	encryptBackup,
-	parseDTag,
 	type BackupPayloadV1,
 	type NostrEvent,
 	type SecretBundle,
+	decryptBackup,
+	encryptBackup,
+	parseDTag,
 } from '../lib/crypto';
-import { readBackupArchive, writeBackupArchive } from '../lib/backup';
-import { getRelays } from '../lib/config';
 import { BackupError, ValidationError } from '../lib/errors';
 import {
 	promptHidden,
@@ -17,9 +17,9 @@ import {
 import { PublishQuorumError } from '../lib/relay';
 import {
 	SecretManager,
-	getNextSecretTimestamp,
 	type SecretPublication,
 	type SecretStateSnapshot,
+	getNextSecretTimestamp,
 } from '../lib/secret-manager';
 import type { RequiredAuth } from './login';
 import { requireAuth } from './login';
@@ -37,7 +37,7 @@ export interface BackupOptions {
 
 export interface BackupManager {
 	getPublicKey(): string;
-	connect(relays: string[]): void;
+	connect(relays: string[], options?: { authRelays?: string[] }): void;
 	fetchAllSecretStates(): Promise<Map<string, SecretStateSnapshot>>;
 	publishSecrets(
 		project: string,
@@ -102,7 +102,7 @@ async function createBackup(options: BackupOptions, deps: BackupCommandDependenc
 	const auth = await deps.requireCurrentAuth();
 	const manager = deps.createManager(auth);
 	try {
-		manager.connect(await deps.getRelayUrls());
+		manager.connect(await deps.getRelayUrls(), { authRelays: await getAuthRelays() });
 		const states = await manager.fetchAllSecretStates();
 		const payload = buildBackupPayload(manager.getPublicKey(), states, deps.now());
 		const archive = await deps.encrypt(payload, passphrase);
@@ -143,7 +143,7 @@ async function restoreBackup(options: BackupOptions, deps: BackupCommandDependen
 				'restore',
 			);
 		}
-		manager.connect(await deps.getRelayUrls());
+		manager.connect(await deps.getRelayUrls(), { authRelays: await getAuthRelays() });
 		const destination = await manager.fetchAllSecretStates();
 		const plan = preflightRestore(
 			payload,

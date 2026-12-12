@@ -12,8 +12,9 @@ import type { Env } from '../src/types';
 describe('managed relay metadata truth', () => {
 	it('advertises only implemented protocol and access behavior', () => {
 		expect(relayInfo.name).toBe('Redshift Managed Relay Candidate');
-		expect(relayInfo.supported_nips).toEqual([1, 11, 40, 42, 59]);
+		expect(relayInfo.supported_nips).toEqual([1, 11, 42, 59]);
 		expect(relayInfo.supported_nips).not.toContain(9);
+		expect(relayInfo.supported_nips).not.toContain(40);
 		expect(relayInfo.supported_nips).not.toContain(78);
 		expect(relayInfo.limitation?.auth_required).toBe(AUTH_REQUIRED);
 		expect(PAY_TO_RELAY_ENABLED).toBe(false);

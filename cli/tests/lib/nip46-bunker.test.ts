@@ -688,4 +688,44 @@ describe('NIP-46 bunker handler', () => {
 		expect(reconnect.result).toBe('ack');
 		expect(encrypt.error).toContain('not permitted');
 	});
+
+	it('rejects arbitrary third-party pubkey nip44_encrypt, duplicate request ids, and labels decrypt errors', async () => {
+		const clientPubkey = getPublicKey(new Uint8Array(32).fill(3));
+		const thirdPartyPubkey = getPublicKey(new Uint8Array(32).fill(9));
+		const handler = createNip46BunkerHandler({
+			signerSecretKey: new Uint8Array(32).fill(1),
+			userSecretKey: new Uint8Array(32).fill(2),
+			relays: ['wss://relay.test'],
+			secret: 'connect-secret',
+		});
+		await handler.handleRequest(clientPubkey, {
+			id: 'connect-once',
+			method: 'connect',
+			params: [handler.getSignerPublicKey(), 'connect-secret'],
+		});
+
+		// Replay of an already-processed request id is rejected
+		const replay = await handler.handleRequest(clientPubkey, {
+			id: 'connect-once',
+			method: 'ping',
+			params: [],
+		});
+		expect(replay.error).toContain('duplicate request id');
+
+		// Third-party pubkey encryption oracle is blocked
+		const oracle = await handler.handleRequest(clientPubkey, {
+			id: 'oracle-1',
+			method: 'nip44_encrypt',
+			params: [thirdPartyPubkey, 'secret'],
+		});
+		expect(oracle.error).toContain('only permitted for the user or connected client pubkey');
+
+		// Cryptographic decrypt failures include structured prefix for F-01 classification
+		const badDecrypt = await handler.handleRequest(clientPubkey, {
+			id: 'decrypt-bad',
+			method: 'nip44_decrypt',
+			params: [handler.getUserPublicKey(), 'invalid-ciphertext'],
+		});
+		expect(badDecrypt.error).toContain('nip44_decrypt_failed:');
+	});
 });

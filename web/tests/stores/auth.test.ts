@@ -5,6 +5,7 @@ import {
 	hasNip44Capabilities,
 	loadProfileFromEventStore,
 	serializeBunkerConnection,
+	validateBunkerRelayUrls,
 } from '$lib/stores/auth.svelte';
 import { disconnect as disconnectRelays, eventStore } from '$lib/stores/nostr.svelte';
 import { secureRetrieve, secureStore } from '$lib/stores/secure-storage';
@@ -258,5 +259,25 @@ describe('Auth Store - NIP-19 encoding', () => {
 
 		expect(nsec.startsWith('nsec1')).toBe(true);
 		expect(npub.startsWith('npub1')).toBe(true);
+	});
+
+	it('validates bunker relay URLs and pins userPubkey in serialized bunker connections', () => {
+		expect(validateBunkerRelayUrls(['wss://relay.damus.io', 'ws://localhost:8080'])).toEqual([
+			'wss://relay.damus.io/',
+			'ws://localhost:8080/',
+		]);
+		expect(() => validateBunkerRelayUrls(['ws://attacker.example'])).toThrow();
+		expect(() => validateBunkerRelayUrls(['wss://10.0.0.1/'])).toThrow();
+		expect(() => validateBunkerRelayUrls(['https://evil.example'])).toThrow();
+
+		const serialized = serializeBunkerConnection({
+			pubkey: 'a'.repeat(64),
+			relays: ['wss://relay.damus.io/'],
+			secret: 'one-time-secret',
+			userPubkey: 'b'.repeat(64),
+		});
+		const parsed = JSON.parse(serialized);
+		expect(parsed.userPubkey).toBe('b'.repeat(64));
+		expect(parsed.secret).toBeUndefined();
 	});
 });

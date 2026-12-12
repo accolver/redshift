@@ -1,13 +1,51 @@
+import {
+	MAX_CONTENT_LENGTH,
+	MAX_EVENT_TAGS,
+	MAX_MESSAGE_LENGTH,
+	MAX_TAG_VALUE_LENGTH,
+} from './config';
 import type { NostrEvent } from './types';
 
 export const REDSHIFT_GIFT_WRAP_KIND = 1059;
 export const REDSHIFT_SECRET_KIND = 30078;
 export const REDSHIFT_TYPE_TAG = 'redshift-secrets';
 const PUBKEY = /^[0-9a-f]{64}$/;
+const TEXT_ENCODER = new TextEncoder();
+const MAX_TAG_ELEMENTS = 16;
 
 export type PolicyDecision =
 	| { allowed: true; principal: string }
 	| { allowed: false; reason: string };
+
+export function validateMessageByteLength(byteLength: number): boolean {
+	return Number.isFinite(byteLength) && byteLength >= 0 && byteLength <= MAX_MESSAGE_LENGTH;
+}
+
+export function validateEventLimits(
+	event: NostrEvent,
+): { allowed: true } | { allowed: false; reason: string } {
+	const contentBytes = TEXT_ENCODER.encode(event.content).byteLength;
+	if (contentBytes > MAX_CONTENT_LENGTH) {
+		return { allowed: false, reason: `event content exceeds ${MAX_CONTENT_LENGTH} bytes` };
+	}
+	if (!Array.isArray(event.tags) || event.tags.length > MAX_EVENT_TAGS) {
+		return { allowed: false, reason: `event tags exceed limit of ${MAX_EVENT_TAGS}` };
+	}
+	if (event.kind === REDSHIFT_GIFT_WRAP_KIND && event.tags.length !== 2) {
+		return { allowed: false, reason: 'Redshift Gift Wrap must contain only p and t tags' };
+	}
+	for (const tag of event.tags) {
+		if (!Array.isArray(tag) || tag.length === 0 || tag.length > MAX_TAG_ELEMENTS) {
+			return { allowed: false, reason: 'event tag structure exceeds limits' };
+		}
+		for (const part of tag) {
+			if (typeof part !== 'string' || TEXT_ENCODER.encode(part).byteLength > MAX_TAG_VALUE_LENGTH) {
+				return { allowed: false, reason: `event tag value exceeds ${MAX_TAG_VALUE_LENGTH} bytes` };
+			}
+		}
+	}
+	return { allowed: true };
+}
 
 export function getRedshiftRecipient(event: NostrEvent): string | null {
 	if (event.kind !== REDSHIFT_GIFT_WRAP_KIND) return null;
@@ -27,6 +65,8 @@ export function authorizeEventWrite(
 	if (event.kind === REDSHIFT_SECRET_KIND) {
 		return { allowed: false, reason: 'plaintext secret events are not allowed' };
 	}
+	const limits = validateEventLimits(event);
+	if (!limits.allowed) return limits;
 	if (event.kind === REDSHIFT_GIFT_WRAP_KIND) {
 		const recipient = getRedshiftRecipient(event);
 		if (!recipient) return { allowed: false, reason: 'invalid Redshift recipient/type tags' };

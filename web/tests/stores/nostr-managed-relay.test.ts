@@ -5,8 +5,8 @@
  * Tests for checkManagedRelayAccess, getRelaysForUser, syncSecretsToManagedRelay
  */
 
-import type { EventTemplate, NostrEvent } from 'nostr-tools';
 import { HISTORY_LIMITS } from '@redshift/crypto';
+import type { EventTemplate, NostrEvent } from 'nostr-tools';
 import { Subscription } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -530,16 +530,16 @@ describe('Managed Relay Integration', () => {
 			expect(mockPublish).toHaveBeenCalledWith([MANAGED_RELAY], giftWrapEvent);
 		});
 
-		it('syncs kind 30078 (Redshift) events', async () => {
+		it('skips plaintext kind 30078 (Redshift) metadata events on managed relay', async () => {
 			const store = eventStore as unknown as { __addMockEvent: (e: NostrEvent) => void };
 			const redshiftEvent = createMockEvent(30078, 'redshift-1');
 			store.__addMockEvent(redshiftEvent);
 
 			const result = await syncSecretsToManagedRelay();
 
-			expect(result.synced).toBe(1);
+			expect(result.synced).toBe(0);
 			expect(result.errors).toBe(0);
-			expect(mockPublish).toHaveBeenCalledWith([MANAGED_RELAY], redshiftEvent);
+			expect(mockPublish).not.toHaveBeenCalled();
 		});
 
 		it('ignores other event kinds', async () => {
@@ -554,7 +554,7 @@ describe('Managed Relay Integration', () => {
 			expect(mockPublish).toHaveBeenCalledTimes(1);
 		});
 
-		it('counts multiple synced events correctly', async () => {
+		it('counts multiple synced kind 1059 events while excluding kind 30078', async () => {
 			const store = eventStore as unknown as { __addMockEvent: (e: NostrEvent) => void };
 			store.__addMockEvent(createMockEvent(1059, 'gift-wrap-1'));
 			store.__addMockEvent(createMockEvent(1059, 'gift-wrap-2'));
@@ -563,9 +563,9 @@ describe('Managed Relay Integration', () => {
 
 			const result = await syncSecretsToManagedRelay();
 
-			expect(result.synced).toBe(4);
+			expect(result.synced).toBe(2);
 			expect(result.errors).toBe(0);
-			expect(mockPublish).toHaveBeenCalledTimes(4);
+			expect(mockPublish).toHaveBeenCalledTimes(2);
 		});
 
 		it('counts errors when publish fails', async () => {

@@ -1,17 +1,17 @@
+import { getAuthRelays, getRelays, loadProjectConfig } from '../lib/config';
 import {
+	type SecretHistoryObservation,
+	type SecretHistoryVersion,
 	compareSecretHistoryVersions,
 	decodeHistoryCursor,
 	paginateSecretHistory,
-	type SecretHistoryObservation,
-	type SecretHistoryVersion,
 } from '../lib/crypto';
-import { getRelays, loadProjectConfig } from '../lib/config';
 import { ValidationError } from '../lib/errors';
 import { PublishQuorumError } from '../lib/relay';
 import {
 	SecretManager,
-	getNextSecretTimestamp,
 	type SecretPublication,
+	getNextSecretTimestamp,
 } from '../lib/secret-manager';
 import type { NostrEvent, RedshiftConfig, SecretBundle } from '../lib/types';
 import { validateEnvironment, validateProjectId } from '../lib/validation';
@@ -38,7 +38,7 @@ export interface HistoryOptions {
 
 export interface HistoryManager {
 	getPublicKey(): string;
-	connect(relays: string[]): void;
+	connect(relays: string[], options?: { authRelays?: string[] }): void;
 	fetchSecretHistory(project: string, environment: string): Promise<SecretHistoryObservation>;
 	publishSecrets(
 		project: string,
@@ -74,7 +74,9 @@ export async function historyCommand(
 	const auth = await deps.requireCurrentAuth();
 	const manager = deps.createManager(auth);
 	try {
-		manager.connect(projectConfig?.relays ?? (await deps.getRelayUrls()));
+		manager.connect(projectConfig?.relays ?? (await deps.getRelayUrls()), {
+			authRelays: await getAuthRelays(),
+		});
 		const history = await manager.fetchSecretHistory(project, environment);
 		switch (options.subcommand) {
 			case 'list':

@@ -60,3 +60,64 @@ export class RelayObservationBudget {
 		}
 	}
 }
+
+/**
+ * Per-relay isolated observation budget so a single flooded or hostile public
+ * relay is quarantined without blocking healthy relays in the same pool.
+ */
+export class PerRelayObservationBudget {
+	private readonly relayBudgets = new Map<string, RelayObservationBudget>();
+	private readonly quarantined = new Set<string>();
+	private readonly seen = new Set<string>();
+	private readonly totalRelays: number;
+
+	constructor(relays: readonly string[] = []) {
+		const unique = [...new Set(relays)];
+		this.totalRelays = Math.max(1, unique.length);
+		for (const relay of unique) {
+			this.relayBudgets.set(relay, new RelayObservationBudget());
+		}
+	}
+
+	isQuarantined(relay: string): boolean {
+		return this.quarantined.has(relay);
+	}
+
+	getQuarantinedRelays(): string[] {
+		return [...this.quarantined];
+	}
+
+	allQuarantined(): boolean {
+		return this.quarantined.size >= this.totalRelays;
+	}
+
+	acceptFromRelay(relay: string, event: NostrEvent): { accepted: boolean; quarantined: boolean } {
+		if (this.quarantined.has(relay)) {
+			return { accepted: false, quarantined: true };
+		}
+		let budget = this.relayBudgets.get(relay);
+		if (!budget) {
+			budget = new RelayObservationBudget();
+			this.relayBudgets.set(relay, budget);
+		}
+		try {
+			if (!budget.accept(event)) {
+				return { accepted: false, quarantined: false };
+			}
+		} catch (error) {
+			if (error instanceof RelayObservationLimitError) {
+				this.quarantined.add(relay);
+				if (this.allQuarantined()) {
+					throw error;
+				}
+				return { accepted: false, quarantined: true };
+			}
+			throw error;
+		}
+		if (this.seen.has(event.id)) {
+			return { accepted: false, quarantined: false };
+		}
+		this.seen.add(event.id);
+		return { accepted: true, quarantined: false };
+	}
+}

@@ -10,11 +10,6 @@
  * in packages/crypto/tests where they run with Bun's native crypto support.
  */
 
-import { describe, expect, it, vi } from 'vitest';
-import { EventStore } from 'applesauce-core';
-import { firstValueFrom, Observable, of } from 'rxjs';
-import { generateSecretKey, getPublicKey } from 'nostr-tools/pure';
-import { nip44 } from 'nostr-tools';
 import {
 	HISTORY_LIMITS,
 	type NostrEvent,
@@ -23,6 +18,11 @@ import {
 	parseDTag,
 	wrapSecrets,
 } from '@redshift/crypto';
+import { EventStore } from 'applesauce-core';
+import { nip44 } from 'nostr-tools';
+import { generateSecretKey, getPublicKey } from 'nostr-tools/pure';
+import { Observable, firstValueFrom, of } from 'rxjs';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	GiftWrapHistoryModel,
 	GiftWrapSecretsModel,
@@ -397,7 +397,45 @@ describe('Authenticated history model', () => {
 		expect(calls).toBe(2);
 	});
 
-	it('fails closed and retries when a remote signer reports invalid ciphertext', async () => {
+	it('skips unsolicited events on deterministic NIP-44 crypto failure without bricking valid secrets', async () => {
+		clearDecryptionCache();
+		const privateKey = generateSecretKey();
+		const otherKey = generateSecretKey();
+		const { event: validEvent } = wrapSecrets({ API_KEY: 'secret' }, privateKey, 'project|dev');
+		const { event: foreignEvent } = wrapSecrets({ OTHER: 'spam' }, otherKey, 'other|dev');
+		const eventStore = new EventStore();
+		eventStore.add(foreignEvent);
+		eventStore.add(validEvent);
+		const ownerPubkey = validEvent.tags.find((tag) => tag[0] === 'p')![1]!;
+		// Re-tag foreign event to target owner (poison-pill attack)
+		const poisonEvent = {
+			...foreignEvent,
+			tags: [
+				['p', ownerPubkey],
+				['t', 'redshift-secrets'],
+			],
+		};
+		const isolatedStore = new EventStore();
+		isolatedStore.add(poisonEvent);
+		isolatedStore.add(validEvent);
+		const decryptor = {
+			type: 'decryptFn' as const,
+			expectedAuthor: ownerPubkey,
+			fn: async (pubkey: string, ciphertext: string) => {
+				if (ciphertext === poisonEvent.content) {
+					throw new Error('Invalid MAC');
+				}
+				const { nip44 } = await import('nostr-tools');
+				const ck = nip44.v2.utils.getConversationKey(privateKey, pubkey);
+				return nip44.v2.decrypt(ciphertext, ck);
+			},
+		};
+		const result = await firstValueFrom(createSharedDecryptionPipeline(isolatedStore, decryptor));
+		expect(result.events).toHaveLength(1);
+		expect(result.events[0]?.result.secrets).toEqual({ API_KEY: 'secret' });
+	});
+
+	it('fails closed and retries when a remote signer returns an unknown error', async () => {
 		clearDecryptionCache();
 		const privateKey = generateSecretKey();
 		const { event } = wrapSecrets({ API_KEY: 'secret' }, privateKey, 'project|dev');
@@ -409,7 +447,7 @@ describe('Authenticated history model', () => {
 			expectedAuthor: event.tags.find((tag) => tag[0] === 'p')![1]!,
 			fn: async () => {
 				calls += 1;
-				throw new Error('Invalid MAC');
+				throw new Error('Unexpected signer internal error');
 			},
 		};
 		await expect(

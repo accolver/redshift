@@ -14,7 +14,12 @@ __export(config_exports, {
   DB_PRUNE_TARGET_GB: () => DB_PRUNE_TARGET_GB,
   DB_PRUNING_ENABLED: () => DB_PRUNING_ENABLED,
   DB_SIZE_THRESHOLD_GB: () => DB_SIZE_THRESHOLD_GB,
+  MAX_CONTENT_LENGTH: () => MAX_CONTENT_LENGTH,
+  MAX_EVENT_TAGS: () => MAX_EVENT_TAGS,
+  MAX_MESSAGE_LENGTH: () => MAX_MESSAGE_LENGTH,
+  MAX_PREAUTH_HANDSHAKE_MS: () => MAX_PREAUTH_HANDSHAKE_MS,
   MAX_PRINCIPAL_SUBSCRIPTIONS: () => MAX_PRINCIPAL_SUBSCRIPTIONS,
+  MAX_TAG_VALUE_LENGTH: () => MAX_TAG_VALUE_LENGTH,
   PAY_TO_RELAY_ENABLED: () => PAY_TO_RELAY_ENABLED,
   PUBKEY_RATE_LIMIT: () => PUBKEY_RATE_LIMIT,
   RELAY_ACCESS_PRICE_SATS: () => RELAY_ACCESS_PRICE_SATS,
@@ -49,24 +54,29 @@ var PAY_TO_RELAY_ENABLED = false;
 var RELAY_ACCESS_PRICE_SATS = 12121;
 var AUTH_REQUIRED = true;
 var AUTH_TIMEOUT_MS = 6e5;
+var MAX_PREAUTH_HANDSHAKE_MS = 3e4;
 var MAX_PRINCIPAL_SUBSCRIPTIONS = 100;
+var MAX_MESSAGE_LENGTH = 524288;
+var MAX_EVENT_TAGS = 100;
+var MAX_CONTENT_LENGTH = 7e4;
+var MAX_TAG_VALUE_LENGTH = 1024;
 var relayInfo = {
   name: "Redshift Managed Relay Candidate",
   description: "Development candidate; no Cloud subscription, retention guarantee, or SLA is launched.",
   pubkey: "aff03d8890c3d3031135d634fdeddeec652d76d828b2efbd3c5de430fc17e6b9",
   contact: "support@redshiftapp.com",
-  supported_nips: [1, 11, 40, 42, 59],
+  supported_nips: [1, 11, 42, 59],
   software: "https://github.com/Spl0itable/nosflare",
   version: "8.0.0",
   icon: "https://redshiftapp.com/logo-dark.png",
   privacy_policy: "https://redshiftapp.com/relay/privacy-policy",
   terms_of_service: "https://redshiftapp.com/relay/terms-of-service",
   limitation: {
-    max_message_length: 524288,
+    max_message_length: MAX_MESSAGE_LENGTH,
     max_subscriptions: MAX_PRINCIPAL_SUBSCRIPTIONS,
     max_limit: 1e3,
-    max_event_tags: 100,
-    max_content_length: 7e4,
+    max_event_tags: MAX_EVENT_TAGS,
+    max_content_length: MAX_CONTENT_LENGTH,
     auth_required: AUTH_REQUIRED,
     payment_required: PAY_TO_RELAY_ENABLED,
     restricted_writes: true
@@ -92,7 +102,7 @@ var allowedTags = /* @__PURE__ */ new Set([]);
 var PUBKEY_RATE_LIMIT = { rate: 50 / 6e4, capacity: 50 };
 var REQ_RATE_LIMIT = { rate: 500 / 6e4, capacity: 500 };
 var excludedRateLimitKinds = /* @__PURE__ */ new Set([3, 10002]);
-var DB_PRUNING_ENABLED = true;
+var DB_PRUNING_ENABLED = false;
 var DB_SIZE_THRESHOLD_GB = 9;
 var DB_PRUNE_BATCH_SIZE = 1e3;
 var DB_PRUNE_TARGET_GB = 8;
@@ -2780,6 +2790,8 @@ __name(_RateLimiter, "RateLimiter");
 var RateLimiter = _RateLimiter;
 
 // src/principal-quota.ts
+var MAX_TRACKED_PRINCIPALS = 2048;
+var IDLE_LIMITER_TTL_MS = 10 * 60 * 1e3;
 var _PrincipalQuotaRegistry = class _PrincipalQuotaRegistry {
   constructor(publishConfig, requestConfig, maxSubscriptions) {
     this.publishConfig = publishConfig;
@@ -2820,12 +2832,31 @@ var _PrincipalQuotaRegistry = class _PrincipalQuotaRegistry {
     }
   }
   getLimiter(limiters, principal, config) {
-    let limiter = limiters.get(principal);
-    if (!limiter) {
-      limiter = new RateLimiter(config.rate, config.capacity);
-      limiters.set(principal, limiter);
+    const now = Date.now();
+    const existing = limiters.get(principal);
+    if (existing) {
+      existing.lastUsedAt = now;
+      limiters.delete(principal);
+      limiters.set(principal, existing);
+      return existing.limiter;
     }
-    return limiter;
+    if (limiters.size >= MAX_TRACKED_PRINCIPALS) {
+      const cutoff = now - IDLE_LIMITER_TTL_MS;
+      for (const [key, entry2] of limiters) {
+        if (entry2.lastUsedAt < cutoff) limiters.delete(key);
+      }
+      while (limiters.size >= MAX_TRACKED_PRINCIPALS) {
+        const oldest = limiters.keys().next().value;
+        if (oldest === void 0) break;
+        limiters.delete(oldest);
+      }
+    }
+    const entry = {
+      limiter: new RateLimiter(config.rate, config.capacity),
+      lastUsedAt: now
+    };
+    limiters.set(principal, entry);
+    return entry.limiter;
   }
 };
 __name(_PrincipalQuotaRegistry, "PrincipalQuotaRegistry");
@@ -2836,6 +2867,36 @@ var REDSHIFT_GIFT_WRAP_KIND = 1059;
 var REDSHIFT_SECRET_KIND = 30078;
 var REDSHIFT_TYPE_TAG = "redshift-secrets";
 var PUBKEY2 = /^[0-9a-f]{64}$/;
+var TEXT_ENCODER = new TextEncoder();
+var MAX_TAG_ELEMENTS = 16;
+function validateMessageByteLength(byteLength) {
+  return Number.isFinite(byteLength) && byteLength >= 0 && byteLength <= MAX_MESSAGE_LENGTH;
+}
+__name(validateMessageByteLength, "validateMessageByteLength");
+function validateEventLimits(event) {
+  const contentBytes = TEXT_ENCODER.encode(event.content).byteLength;
+  if (contentBytes > MAX_CONTENT_LENGTH) {
+    return { allowed: false, reason: `event content exceeds ${MAX_CONTENT_LENGTH} bytes` };
+  }
+  if (!Array.isArray(event.tags) || event.tags.length > MAX_EVENT_TAGS) {
+    return { allowed: false, reason: `event tags exceed limit of ${MAX_EVENT_TAGS}` };
+  }
+  if (event.kind === REDSHIFT_GIFT_WRAP_KIND && event.tags.length !== 2) {
+    return { allowed: false, reason: "Redshift Gift Wrap must contain only p and t tags" };
+  }
+  for (const tag of event.tags) {
+    if (!Array.isArray(tag) || tag.length === 0 || tag.length > MAX_TAG_ELEMENTS) {
+      return { allowed: false, reason: "event tag structure exceeds limits" };
+    }
+    for (const part of tag) {
+      if (typeof part !== "string" || TEXT_ENCODER.encode(part).byteLength > MAX_TAG_VALUE_LENGTH) {
+        return { allowed: false, reason: `event tag value exceeds ${MAX_TAG_VALUE_LENGTH} bytes` };
+      }
+    }
+  }
+  return { allowed: true };
+}
+__name(validateEventLimits, "validateEventLimits");
 function getRedshiftRecipient(event) {
   if (event.kind !== REDSHIFT_GIFT_WRAP_KIND) return null;
   const recipientTags = event.tags.filter((tag) => tag[0] === "p");
@@ -2851,6 +2912,8 @@ function authorizeEventWrite(event, authenticatedPrincipal) {
   if (event.kind === REDSHIFT_SECRET_KIND) {
     return { allowed: false, reason: "plaintext secret events are not allowed" };
   }
+  const limits = validateEventLimits(event);
+  if (!limits.allowed) return limits;
   if (event.kind === REDSHIFT_GIFT_WRAP_KIND) {
     const recipient = getRedshiftRecipient(event);
     if (!recipient) return { allowed: false, reason: "invalid Redshift recipient/type tags" };
@@ -3206,23 +3269,6 @@ async function hasPaidForRelay(pubkey, env) {
   }
 }
 __name(hasPaidForRelay, "hasPaidForRelay");
-async function savePaidPubkey(pubkey, env) {
-  try {
-    const session = env.RELAY_DATABASE.withSession("first-primary");
-    await session.prepare(`
-      INSERT INTO paid_pubkeys (pubkey, paid_at, amount_sats)
-      VALUES (?, ?, ?)
-      ON CONFLICT(pubkey) DO UPDATE SET
-        paid_at = excluded.paid_at,
-        amount_sats = excluded.amount_sats
-    `).bind(pubkey, Math.floor(Date.now() / 1e3), RELAY_ACCESS_PRICE_SATS2).run();
-    return true;
-  } catch (error) {
-    console.error(`Error saving paid pubkey ${pubkey}:`, error);
-    return false;
-  }
-}
-__name(savePaidPubkey, "savePaidPubkey");
 function fetchEventFromFallbackRelay(pubkey) {
   return new Promise((resolve, reject) => {
     const fallbackRelayUrl = "wss://relay.nostr.band";
@@ -4683,148 +4729,6 @@ function handleNIP05Request(url) {
   });
 }
 __name(handleNIP05Request, "handleNIP05Request");
-async function handleCheckPayment(request, env) {
-  const url = new URL(request.url);
-  const pubkey = url.searchParams.get("pubkey");
-  if (!pubkey) {
-    return new Response(JSON.stringify({ error: "Missing pubkey" }), {
-      status: 400,
-      headers: { "Content-Type": "application/json" }
-    });
-  }
-  const paid = await hasPaidForRelay(pubkey, env);
-  return new Response(JSON.stringify({ paid }), {
-    status: 200,
-    headers: {
-      "Content-Type": "application/json",
-      "Access-Control-Allow-Origin": "*"
-    }
-  });
-}
-__name(handleCheckPayment, "handleCheckPayment");
-async function handlePaymentNotification(request, env) {
-  if (request.method !== "POST") {
-    return new Response("Method not allowed", { status: 405 });
-  }
-  const jsonHeaders = {
-    "Content-Type": "application/json",
-    "Access-Control-Allow-Origin": "*"
-  };
-  try {
-    const url = new URL(request.url);
-    const npub = url.searchParams.get("npub");
-    if (!npub) {
-      return new Response(JSON.stringify({ error: "Missing npub query parameter" }), {
-        status: 400,
-        headers: jsonHeaders
-      });
-    }
-    let body;
-    try {
-      body = await request.json();
-    } catch {
-      return new Response(JSON.stringify({ error: "Invalid JSON body" }), {
-        status: 400,
-        headers: jsonHeaders
-      });
-    }
-    if (!body.zapReceipt) {
-      return new Response(JSON.stringify({ error: "Missing zapReceipt in request body" }), {
-        status: 401,
-        headers: jsonHeaders
-      });
-    }
-    const zapReceipt = body.zapReceipt;
-    if (zapReceipt.kind !== 9735) {
-      return new Response(JSON.stringify({ error: "Invalid zap receipt: expected kind 9735" }), {
-        status: 401,
-        headers: jsonHeaders
-      });
-    }
-    if (!zapReceipt.id || !zapReceipt.pubkey || !zapReceipt.sig) {
-      return new Response(
-        JSON.stringify({ error: "Invalid zap receipt: missing id, pubkey, or sig" }),
-        {
-          status: 401,
-          headers: jsonHeaders
-        }
-      );
-    }
-    const validSig = await verifyEventSignature(zapReceipt);
-    if (!validSig) {
-      return new Response(
-        JSON.stringify({ error: "Invalid zap receipt: signature verification failed" }),
-        {
-          status: 401,
-          headers: jsonHeaders
-        }
-      );
-    }
-    const pTag = zapReceipt.tags.find((t) => t[0] === "p");
-    if (!pTag || pTag[1] !== relayInfo2.pubkey) {
-      return new Response(
-        JSON.stringify({
-          error: "Invalid zap receipt: payment was not directed to this relay"
-        }),
-        {
-          status: 401,
-          headers: jsonHeaders
-        }
-      );
-    }
-    const descriptionTag = zapReceipt.tags.find((t) => t[0] === "description");
-    if (!descriptionTag || !descriptionTag[1]) {
-      return new Response(
-        JSON.stringify({ error: "Invalid zap receipt: missing description tag" }),
-        {
-          status: 401,
-          headers: jsonHeaders
-        }
-      );
-    }
-    let zapRequest;
-    try {
-      zapRequest = JSON.parse(descriptionTag[1]);
-    } catch {
-      return new Response(
-        JSON.stringify({ error: "Invalid zap receipt: malformed description tag" }),
-        {
-          status: 401,
-          headers: jsonHeaders
-        }
-      );
-    }
-    if (!zapRequest.pubkey || zapRequest.pubkey !== npub) {
-      return new Response(
-        JSON.stringify({
-          error: "Invalid zap receipt: npub does not match zap request sender"
-        }),
-        {
-          status: 401,
-          headers: jsonHeaders
-        }
-      );
-    }
-    const success = await savePaidPubkey(npub, env);
-    return new Response(
-      JSON.stringify({
-        success,
-        message: success ? "Payment recorded successfully" : "Failed to save payment"
-      }),
-      {
-        status: success ? 200 : 500,
-        headers: jsonHeaders
-      }
-    );
-  } catch (error) {
-    console.error("Error processing payment notification:", error);
-    return new Response(JSON.stringify({ error: "Invalid request" }), {
-      status: 400,
-      headers: jsonHeaders
-    });
-  }
-}
-__name(handlePaymentNotification, "handlePaymentNotification");
 async function getOptimalDO(cf, env) {
   const continent = cf?.continent || "NA";
   const country = cf?.country || "US";
@@ -5219,12 +5123,6 @@ var relay_worker_default = {
   async fetch(request, env, ctx) {
     try {
       const url = new URL(request.url);
-      if (request.method === "POST" && url.searchParams.has("notify-zap") && PAY_TO_RELAY_ENABLED2) {
-        return await handlePaymentNotification(request, env);
-      }
-      if (url.pathname === "/api/check-payment" && PAY_TO_RELAY_ENABLED2) {
-        return await handleCheckPayment(request, env);
-      }
       if (url.pathname === "/") {
         if (request.headers.get("Upgrade") === "websocket") {
           const cf = request.cf;
@@ -5280,7 +5178,15 @@ var relay_worker_default = {
           console.log("Database size is within limits. No pruning needed.");
         }
       } else {
-        console.log("Database pruning is disabled.");
+        const currentSizeBytes = await getDatabaseSizeBytes(session);
+        const currentSizeGB = currentSizeBytes / (1024 * 1024 * 1024);
+        if (currentSizeGB >= DB_SIZE_THRESHOLD_GB2) {
+          console.warn(
+            `Database size (${currentSizeGB.toFixed(2)} GB) reached threshold (${DB_SIZE_THRESHOLD_GB2} GB); pruning is disabled to protect encrypted secrets.`
+          );
+        } else {
+          console.log(`Database pruning is disabled. Current size: ${currentSizeGB.toFixed(2)} GB`);
+        }
       }
       console.log("Running PRAGMA optimize...");
       await session.prepare("PRAGMA optimize").run();
@@ -5352,10 +5258,32 @@ var _RelayWebSocket = class _RelayWebSocket {
       await this.cleanup();
       return;
     }
+    let hasPreAuthSockets = false;
+    if (AUTH_REQUIRED) {
+      for (const ws of activeWebSockets) {
+        const attachment = ws.deserializeAttachment();
+        if (!attachment || attachment.authenticatedPubkey) continue;
+        const connectedAt = attachment.connectedAt ?? 0;
+        if (connectedAt > 0 && now - connectedAt >= MAX_PREAUTH_HANDSHAKE_MS) {
+          this.sessions.delete(attachment.sessionId);
+          await this.applyDurableQuota({
+            action: "release-preauth",
+            sessionId: attachment.sessionId
+          });
+          try {
+            ws.close(1008, "Authentication timeout");
+          } catch {
+          }
+        } else {
+          hasPreAuthSockets = true;
+        }
+      }
+    }
     this.cleanupProcessedEvents();
-    const nextAlarm = now + this.IDLE_TIMEOUT;
+    const alarmDelay = hasPreAuthSockets ? Math.min(this.IDLE_TIMEOUT, MAX_PREAUTH_HANDSHAKE_MS) : this.IDLE_TIMEOUT;
+    const nextAlarm = now + alarmDelay;
     await this.state.storage.setAlarm(nextAlarm);
-    console.log(`Next alarm scheduled for DO ${this.doName} in ${this.IDLE_TIMEOUT}ms`);
+    console.log(`Next alarm scheduled for DO ${this.doName} in ${alarmDelay}ms`);
   }
   // Cleanup method to clear caches and sessions
   async cleanup() {
@@ -5692,7 +5620,12 @@ var _RelayWebSocket = class _RelayWebSocket {
       `${url.protocol === "http:" ? "ws:" : "wss:"}//${host}${url.pathname}`
     );
     if (!relayUrl) return new Response("Invalid relay URL", { status: 400 });
-    if (!await this.applyDurableQuota({ action: "reserve-preauth", sessionId })) {
+    const clientKey = request.headers.get("cf-connecting-ip")?.trim() || void 0;
+    if (!await this.applyDurableQuota({
+      action: "reserve-preauth",
+      sessionId,
+      ...clientKey ? { clientKey } : {}
+    })) {
       return new Response("Connection quota exceeded", { status: 429 });
     }
     const webSocketPair = new WebSocketPair();
@@ -5714,7 +5647,8 @@ var _RelayWebSocket = class _RelayWebSocket {
       bookmark: session.bookmark,
       host,
       relayUrl,
-      doName: this.doName
+      doName: this.doName,
+      connectedAt: Date.now()
     };
     server.serializeAttachment(attachment);
     this.state.acceptWebSocket(server);
@@ -5773,6 +5707,11 @@ var _RelayWebSocket = class _RelayWebSocket {
     }
     try {
       let parsedMessage;
+      const byteLength = typeof message === "string" ? new TextEncoder().encode(message).byteLength : message.byteLength;
+      if (!validateMessageByteLength(byteLength)) {
+        this.sendError(ws, `Message exceeds maximum length of ${MAX_MESSAGE_LENGTH} bytes`);
+        return;
+      }
       if (typeof message === "string") {
         parsedMessage = JSON.parse(message);
       } else {
@@ -5787,6 +5726,7 @@ var _RelayWebSocket = class _RelayWebSocket {
         host: session.host,
         relayUrl: session.relayUrl,
         doName: this.doName,
+        connectedAt: attachment.connectedAt,
         authenticatedPubkey: session.authenticatedPubkey,
         hasPaid: attachment.hasPaid
       };
@@ -5905,12 +5845,8 @@ var _RelayWebSocket = class _RelayWebSocket {
       }
       const writeAuthorization = authorizeEventWrite(event, session.authenticatedPubkey);
       if (!writeAuthorization.allowed) {
-        this.sendOK(
-          session.webSocket,
-          event.id,
-          false,
-          `auth-required: ${writeAuthorization.reason}`
-        );
+        const prefix = session.authenticatedPubkey ? "invalid" : "auth-required";
+        this.sendOK(session.webSocket, event.id, false, `${prefix}: ${writeAuthorization.reason}`);
         return;
       }
       const accountPrincipal = writeAuthorization.principal;
@@ -6496,8 +6432,9 @@ var RelayWebSocket = _RelayWebSocket;
 
 // src/quota-object.ts
 var SUBSCRIPTION_LEASE_MS = 60 * 60 * 1e3;
-var PREAUTH_LEASE_MS = 10 * 60 * 1e3;
+var PREAUTH_LEASE_MS = MAX_PREAUTH_HANDSHAKE_MS;
 var MAX_PREAUTH_CONNECTIONS = 500;
+var MAX_PREAUTH_PER_CLIENT = 10;
 function isQuotaRequest(value) {
   if (!value || typeof value !== "object") return false;
   const request = value;
@@ -6528,7 +6465,7 @@ var _PrincipalQuota = class _PrincipalQuota {
       case "release-session":
         return request.principal && request.sessionId ? this.releaseSession(request.principal, request.sessionId) : false;
       case "reserve-preauth":
-        return request.sessionId ? this.reservePreAuth(request.sessionId) : false;
+        return request.sessionId ? this.reservePreAuth(request.sessionId, request.clientKey) : false;
       case "release-preauth":
         return request.sessionId ? this.releasePreAuth(request.sessionId) : false;
     }
@@ -6588,18 +6525,29 @@ var _PrincipalQuota = class _PrincipalQuota {
       return true;
     });
   }
-  async reservePreAuth(sessionId) {
+  async reservePreAuth(sessionId, clientKey) {
     return this.state.storage.transaction(async (transaction) => {
       const key = "preauth";
       const state = await transaction.get(key) ?? { entries: {} };
       const now = Date.now();
-      for (const [entry, expiresAt] of Object.entries(state.entries)) {
-        if (expiresAt <= now) delete state.entries[entry];
+      let clientActive = 0;
+      for (const [entry, raw] of Object.entries(state.entries)) {
+        const expiresAt = typeof raw === "number" ? raw : raw.expiresAt;
+        if (expiresAt <= now) {
+          delete state.entries[entry];
+          continue;
+        }
+        if (clientKey && entry !== sessionId && typeof raw !== "number" && raw.clientKey === clientKey) {
+          clientActive += 1;
+        }
+      }
+      if (clientKey && clientActive >= MAX_PREAUTH_PER_CLIENT) {
+        return false;
       }
       if (!Object.prototype.hasOwnProperty.call(state.entries, sessionId) && Object.keys(state.entries).length >= MAX_PREAUTH_CONNECTIONS) {
         return false;
       }
-      state.entries[sessionId] = now + PREAUTH_LEASE_MS;
+      state.entries[sessionId] = clientKey ? { expiresAt: now + PREAUTH_LEASE_MS, clientKey } : { expiresAt: now + PREAUTH_LEASE_MS };
       await transaction.put(key, state);
       return true;
     });

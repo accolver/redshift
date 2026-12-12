@@ -15,6 +15,7 @@ import {
 	getPublicKey,
 	verifyEvent,
 } from 'nostr-tools/pure';
+import { MAX_RELAY_CONTENT_LENGTH, measureRelayEvent } from './relay-budget.js';
 import type {
 	GiftWrapResult,
 	NostrEvent,
@@ -24,13 +25,87 @@ import type {
 } from './types.js';
 import { NostrKinds, REDSHIFT_TYPE_TAG } from './types.js';
 import { parseDTag } from './utils.js';
-import { MAX_RELAY_CONTENT_LENGTH, measureRelayEvent } from './relay-budget.js';
 
 const TWO_DAYS_SECONDS = 2 * 24 * 60 * 60;
 export const MAX_RUMOR_FUTURE_SKEW_SECONDS = 300;
 const CANONICAL_PUBKEY = /^[0-9a-f]{64}$/;
 
 export const MAX_NIP44_CIPHERTEXT_LENGTH = MAX_RELAY_CONTENT_LENGTH;
+
+const SIGNER_UNCERTAINTY_PATTERNS = [
+	/\btransport\b/i,
+	/\btime(?:d\s*)?out\b/i,
+	/\bdisconnect(?:ed)?\b/i,
+	/\bnetwork\b/i,
+	/\boffline\b/i,
+	/\bnot\s+connected\b/i,
+	/\bnot\s+permitted\b/i,
+	/\bpermission\b/i,
+	/\bdenied\b/i,
+	/\brejected\b/i,
+	/\brate[-\s]?limit/i,
+	/\bqueue\b/i,
+	/\babort(?:ed)?\b/i,
+	/\bunavailable\b/i,
+	/\bauth\b/i,
+];
+
+const NIP44_CRYPTO_FAILURE_PATTERNS = [
+	/^nip44_decrypt_failed:/i,
+	/\binvalid\s+mac\b/i,
+	/\bmac\s+(?:mismatch|verification\s+failed|check\s+failed)\b/i,
+	/\binvalid\s+padding\b/i,
+	/\binvalid\s+unpadded\s+length\b/i,
+	/\bunknown\s+version\b/i,
+	/\bunsupported\s+(?:nip-?44\s+)?version\b/i,
+	/\binvalid\s+ciphertext\b/i,
+	/\binvalid\s+payload\s+(?:size|length)\b/i,
+	/\binvalid\s+base64\b/i,
+	/\bwrong\s+key\b/i,
+	/\bfailed\s+to\s+decrypt\b/i,
+];
+
+/**
+ * Classify whether a remote signer decryption error is a deterministic NIP-44
+ * cryptographic failure (bad MAC, wrong key, invalid padding/version) rather
+ * than transient transport, timeout, or authorization uncertainty.
+ */
+export function isNip44CryptoFailure(error: unknown): boolean {
+	const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+	if (!message) return false;
+	for (const pattern of SIGNER_UNCERTAINTY_PATTERNS) {
+		if (pattern.test(message)) return false;
+	}
+	for (const pattern of NIP44_CRYPTO_FAILURE_PATTERNS) {
+		if (pattern.test(message)) return true;
+	}
+	return false;
+}
+
+/**
+ * Cheap structural check for an outer Redshift kind-1059 Gift Wrap envelope
+ * before counting it toward observation budgets or invoking a remote signer.
+ */
+export function isValidOuterGiftWrapShape(event: NostrEvent, expectedRecipient?: string): boolean {
+	if (event.kind !== NostrKinds.GIFT_WRAP) return false;
+	if (!CANONICAL_PUBKEY.test(event.id) || !CANONICAL_PUBKEY.test(event.pubkey)) return false;
+	if (typeof event.sig !== 'string' || !/^[0-9a-f]{128}$/.test(event.sig)) return false;
+	if (!Array.isArray(event.tags) || event.tags.length > 16) return false;
+	const recipients = event.tags.filter((tag) => Array.isArray(tag) && tag[0] === 'p');
+	const recipient = recipients[0]?.[1];
+	if (recipients.length !== 1 || !recipient || !CANONICAL_PUBKEY.test(recipient)) return false;
+	if (expectedRecipient && recipient !== expectedRecipient) return false;
+	const typeTags = event.tags.filter(
+		(tag) => Array.isArray(tag) && tag[0] === 't' && tag[1] === REDSHIFT_TYPE_TAG,
+	);
+	if (typeTags.length !== 1) return false;
+	try {
+		validateNip44CiphertextStructure(event.content);
+		return true;
+	} catch {
+		return false;
+	}
+}
 
 /** Reject structurally malformed or excessive NIP-44 v2 payloads before calling a remote signer. */
 export function validateNip44CiphertextStructure(payload: string) {

@@ -20,8 +20,134 @@ import { generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import { getRelays } from './config';
 import { AuthError } from './errors';
 import type { BunkerAuth } from './types';
+import { validateRelayUrl } from './validation';
 
 const DEFAULT_BUNKER_CONNECT_TIMEOUT_MS = 15000;
+const HEX_PUBKEY_PATTERN = /^[0-9a-f]{64}$/;
+const MAX_BUNKER_RELAYS = 16;
+
+function isPrivateOrLinkLocalIpLiteral(hostname: string): boolean {
+	const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+	if (host === '0.0.0.0' || host === '::') return true;
+	if (/^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) return true;
+	const match172 = /^172\.(\d+)\./.exec(host);
+	if (match172) {
+		const second = Number(match172[1]);
+		if (second >= 16 && second <= 31) return true;
+	}
+	const match100 = /^100\.(\d+)\./.exec(host);
+	if (match100) {
+		const second = Number(match100[1]);
+		if (second >= 64 && second <= 127) return true;
+	}
+	if (/^(fc|fd|fe8|fe9|fea|feb)/i.test(host) && host.includes(':')) return true;
+	return false;
+}
+
+/**
+ * Validate relay URLs supplied by a bunker URI or a remote switch_relays response.
+ * Prevents SSRF / plaintext WS downgrade to non-loopback or non-WebSocket targets.
+ */
+export function validateBunkerRelayUrls(relays: unknown): string[] {
+	if (!Array.isArray(relays) || relays.length === 0) {
+		throw new AuthError('Bunker returned no valid relay URLs', 'bunker');
+	}
+	if (relays.length > MAX_BUNKER_RELAYS) {
+		throw new AuthError(`Bunker returned too many relay URLs (max ${MAX_BUNKER_RELAYS})`, 'bunker');
+	}
+	const normalized = new Set<string>();
+	for (const entry of relays) {
+		if (typeof entry !== 'string') {
+			throw new AuthError('Bunker relay URL must be a string', 'bunker');
+		}
+		const trimmed = entry.trim();
+		if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) {
+			throw new AuthError(
+				'Bunker relay URL contains invalid whitespace or control characters',
+				'bunker',
+			);
+		}
+		const validation = validateRelayUrl(trimmed);
+		if (!validation.valid) {
+			throw new AuthError(`Unsafe bunker relay URL: ${validation.error}`, 'bunker');
+		}
+		const parsed = new URL(trimmed);
+		if (parsed.username || parsed.password) {
+			throw new AuthError('Bunker relay URL must not contain embedded credentials', 'bunker');
+		}
+		if (isPrivateOrLinkLocalIpLiteral(parsed.hostname)) {
+			throw new AuthError(
+				'Bunker relay URL must not target a private or link-local IP address',
+				'bunker',
+			);
+		}
+		normalized.add(parsed.href);
+	}
+	return [...normalized];
+}
+
+/**
+ * Sanitize an NIP-46 auth_url before displaying it in a terminal.
+ * Rejects control characters / ANSI escapes and restricts to https: (or loopback http:).
+ */
+export function sanitizeBunkerAuthUrl(rawUrl: string): string | null {
+	if (typeof rawUrl !== 'string') return null;
+	if (/[\x00-\x1f\x7f-\x9f]/.test(rawUrl)) return null;
+	const trimmed = rawUrl.trim();
+	try {
+		const parsed = new URL(trimmed);
+		if (parsed.protocol === 'https:') {
+			return parsed.href;
+		}
+		if (parsed.protocol === 'http:') {
+			const host = parsed.hostname.toLowerCase();
+			if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]') {
+				return parsed.href;
+			}
+		}
+		return null;
+	} catch {
+		return null;
+	}
+}
+
+function validateReturnedUserPubkey(pubkey: string, expectedUserPubkey?: string): string {
+	if (typeof pubkey !== 'string' || !HEX_PUBKEY_PATTERN.test(pubkey)) {
+		throw new AuthError('Bunker returned an invalid user public key', 'bunker');
+	}
+	if (expectedUserPubkey && pubkey !== expectedUserPubkey) {
+		throw new AuthError(
+			'Bunker returned a different user public key than expected; re-authentication is required',
+			'bunker',
+		);
+	}
+	return pubkey;
+}
+
+function guardBunkerPool(pool: ResilientSimplePool): ResilientSimplePool {
+	const originalSubscribeMany = pool.subscribeMany.bind(pool);
+	pool.subscribeMany = ((relays: string[], ...rest: unknown[]) => {
+		const valid = validateBunkerRelayUrls(relays);
+		return (originalSubscribeMany as (r: string[], ...a: unknown[]) => unknown)(valid, ...rest);
+	}) as typeof pool.subscribeMany;
+	const originalPublish = pool.publish.bind(pool);
+	pool.publish = ((relays: string[], ...rest: unknown[]) => {
+		const valid = validateBunkerRelayUrls(relays);
+		return (originalPublish as (r: string[], ...a: unknown[]) => unknown)(valid, ...rest);
+	}) as typeof pool.publish;
+	return pool;
+}
+
+async function safeSwitchBunkerRelays(signer: BunkerSigner, timeoutMs?: number): Promise<void> {
+	const previousRelays = [...signer.bp.relays];
+	await withBunkerTimeout(signer.switchRelays(), timeoutMs, 'Timed out switching bunker relays');
+	try {
+		signer.bp.relays = validateBunkerRelayUrls(signer.bp.relays);
+	} catch (error) {
+		signer.bp.relays = previousRelays;
+		throw error;
+	}
+}
 
 /** Run a bunker operation with a bounded wait and always clear the timeout handle. */
 export async function withBunkerTimeout<T>(
@@ -66,6 +192,8 @@ export interface BunkerConnectOptions {
 	timeout?: number;
 	/** Use a one-shot pairing secret from env auth. Never set for persisted auth. */
 	usePairingSecret?: boolean;
+	/** Expected user pubkey (hex) to pin across reconnects (mitigates NIP-46 key swap) */
+	expectedUserPubkey?: string;
 }
 
 const bunkerSignerPools = new WeakMap<BunkerSigner, ResilientSimplePool>();
@@ -75,8 +203,12 @@ function createBunkerSigner(
 	bp: BunkerPointer,
 	params: BunkerSignerParams,
 ) {
-	const pool = new ResilientSimplePool();
-	const signer = BunkerSigner.fromBunker(clientSecretKey, bp, { ...params, pool });
+	const validatedBp: BunkerPointer = {
+		...bp,
+		relays: validateBunkerRelayUrls(bp.relays),
+	};
+	const pool = guardBunkerPool(new ResilientSimplePool());
+	const signer = BunkerSigner.fromBunker(clientSecretKey, validatedBp, { ...params, pool });
 	bunkerSignerPools.set(signer, pool);
 	return signer;
 }
@@ -140,22 +272,21 @@ export async function connectToBunker(
 		// Connect to the bunker
 		await withBunkerTimeout(signer.connect(), options.timeout, 'Timed out connecting to bunker');
 
-		// Get the user's public key
-		const userPubkey = await withBunkerTimeout(
-			signer.getPublicKey(),
-			options.timeout,
-			'Timed out fetching bunker public key',
+		// Get and validate the user's public key
+		const userPubkey = validateReturnedUserPubkey(
+			await withBunkerTimeout(
+				signer.getPublicKey(),
+				options.timeout,
+				'Timed out fetching bunker public key',
+			),
+			options.expectedUserPubkey,
 		);
-		await withBunkerTimeout(
-			signer.switchRelays(),
-			options.timeout,
-			'Timed out switching bunker relays',
-		);
+		await safeSwitchBunkerRelays(signer, options.timeout);
 
 		return {
 			signer,
 			userPubkey,
-			bunkerPointer: bp,
+			bunkerPointer: signer.bp,
 			clientSecretKey,
 		};
 	} catch (error) {
@@ -187,21 +318,20 @@ export async function reconnectToBunker(
 
 	try {
 		await withBunkerTimeout(signer.connect(), options.timeout, 'Timed out connecting to bunker');
-		const userPubkey = await withBunkerTimeout(
-			signer.getPublicKey(),
-			options.timeout,
-			'Timed out fetching bunker public key',
+		const userPubkey = validateReturnedUserPubkey(
+			await withBunkerTimeout(
+				signer.getPublicKey(),
+				options.timeout,
+				'Timed out fetching bunker public key',
+			),
+			options.expectedUserPubkey,
 		);
-		await withBunkerTimeout(
-			signer.switchRelays(),
-			options.timeout,
-			'Timed out switching bunker relays',
-		);
+		await safeSwitchBunkerRelays(signer, options.timeout);
 
 		return {
 			signer,
 			userPubkey,
-			bunkerPointer: bp,
+			bunkerPointer: signer.bp,
 			clientSecretKey,
 		};
 	} catch (error) {
@@ -248,10 +378,11 @@ export async function reconnectFromBunkerAuth(
 			'bunker',
 		);
 	}
+	const expectedUserPubkey = options.expectedUserPubkey ?? auth.userPubkey;
 	return reconnectToBunker(
 		bunkerAuthToPointer(auth, options.usePairingSecret === true),
 		decodeClientSecretKey(auth.clientSecretKey),
-		options,
+		expectedUserPubkey !== undefined ? { ...options, expectedUserPubkey } : options,
 	);
 }
 
@@ -298,7 +429,7 @@ export async function createNostrConnectUri(
 		uri,
 		clientSecretKey,
 		waitForConnection: async (timeout = 120000) => {
-			const pool = new ResilientSimplePool();
+			const pool = guardBunkerPool(new ResilientSimplePool());
 			let signer: BunkerSigner;
 			try {
 				signer = await BunkerSigner.fromURI(clientSecretKey, uri, { pool }, timeout);
@@ -308,22 +439,29 @@ export async function createNostrConnectUri(
 			}
 			bunkerSignerPools.set(signer, pool);
 
-			const userPubkey = await withBunkerTimeout(
-				signer.getPublicKey(),
-				timeout,
-				'Timed out fetching bunker public key',
-			);
-			await withBunkerTimeout(signer.switchRelays(), timeout, 'Timed out switching bunker relays');
+			try {
+				const userPubkey = validateReturnedUserPubkey(
+					await withBunkerTimeout(
+						signer.getPublicKey(),
+						timeout,
+						'Timed out fetching bunker public key',
+					),
+				);
+				await safeSwitchBunkerRelays(signer, timeout);
 
-			// Extract bunker pointer from signer
-			const bp = signer.bp;
+				// Extract bunker pointer from signer
+				const bp = signer.bp;
 
-			return {
-				signer,
-				userPubkey,
-				bunkerPointer: bp,
-				clientSecretKey,
-			};
+				return {
+					signer,
+					userPubkey,
+					bunkerPointer: bp,
+					clientSecretKey,
+				};
+			} catch (error) {
+				await closeBunkerSigner(signer).catch(() => undefined);
+				throw error;
+			}
 		},
 	};
 }

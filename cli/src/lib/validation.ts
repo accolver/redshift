@@ -7,8 +7,8 @@
  * to prevent invalid data from reaching the relay or causing errors.
  */
 
+import { type ValidationResult, validateSlug as sharedValidateSlug } from '@redshift/crypto';
 import { ValidationError } from './errors';
-import { validateSlug as sharedValidateSlug, type ValidationResult } from '@redshift/crypto';
 
 export type { ValidationResult };
 
@@ -32,11 +32,49 @@ const RESERVED_KEYS = new Set([
 	'PS1',
 	'PS2',
 	'PS4',
-	// Common system variables that could cause issues
+	'BASH_ENV',
+	'ENV',
+	'SHELLOPTS',
+	'ZDOTDIR',
+	'CDPATH',
+	'PROMPT_COMMAND',
+	// Redshift auth variables
+	'REDSHIFT_NSEC',
+	'REDSHIFT_BUNKER',
+	// Dynamic linker & runtime injection variables
 	'LD_LIBRARY_PATH',
 	'LD_PRELOAD',
+	'LD_AUDIT',
+	'LD_DEBUG',
+	'LD_CONFIG',
+	'GLIBC_TUNABLES',
+	'GCONV_PATH',
 	'DYLD_LIBRARY_PATH',
 	'DYLD_INSERT_LIBRARIES',
+	'DYLD_FRAMEWORK_PATH',
+	'DYLD_FORCE_FLAT_NAMESPACE',
+	'DYLD_SHARED_CACHE_DIR',
+	'NODE_OPTIONS',
+	'NODE_PATH',
+	'NODE_EXTRA_CA_CERTS',
+	'BUN_OPTIONS',
+	'DENO_DIR',
+	'PYTHONPATH',
+	'PYTHONHOME',
+	'PYTHONSTARTUP',
+	'PYTHONUSERBASE',
+	'PYTHONWARNINGS',
+	'RUBYOPT',
+	'RUBYLIB',
+	'PERL5OPT',
+	'PERL5LIB',
+	'JAVA_TOOL_OPTIONS',
+	'_JAVA_OPTIONS',
+	'JDK_JAVA_OPTIONS',
+	'GIT_SSH_COMMAND',
+	'GIT_EXEC_PATH',
+	'COMSPEC',
+	'PATHEXT',
 ]);
 
 /**
@@ -69,8 +107,9 @@ export function validateSecretKey(key: string): ValidationResult {
 		};
 	}
 
-	// Check reserved keys (warning, not error - allow override)
-	if (RESERVED_KEYS.has(key)) {
+	// Check reserved keys case-insensitively and block Bash exported functions
+	const canonicalKey = key.toUpperCase();
+	if (RESERVED_KEYS.has(canonicalKey) || canonicalKey.startsWith('BASH_FUNC_')) {
 		return {
 			valid: false,
 			error: `'${key}' is a reserved system variable. Using it may cause unexpected behavior.`,
@@ -121,7 +160,7 @@ export function validateEnvironment(environment: string): ValidationResult {
  * @returns ValidationResult with valid flag and optional error
  */
 export function validateSecretValue(value: string): ValidationResult {
-	if (value.length > 65536) {
+	if (Buffer.byteLength(value, 'utf8') > 65536) {
 		return { valid: false, error: 'Secret value cannot exceed 64KB' };
 	}
 

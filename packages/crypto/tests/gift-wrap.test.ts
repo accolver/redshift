@@ -9,18 +9,20 @@ import { nip44 } from 'nostr-tools';
 import { createRumor, createSeal } from 'nostr-tools/nip59';
 import { finalizeEvent, generateSecretKey, getEventHash, getPublicKey } from 'nostr-tools/pure';
 import {
+	MAX_NIP44_CIPHERTEXT_LENGTH,
 	type NostrEvent,
 	NostrKinds,
 	REDSHIFT_TYPE_TAG,
 	type SecretBundle,
 	compareSecretVersions,
-	MAX_NIP44_CIPHERTEXT_LENGTH,
-	validateGiftWrapEnvelope,
 	createTombstone,
 	getRedshiftSecretsFilter,
+	isNip44CryptoFailure,
 	isRedshiftSecretsEvent,
+	isValidOuterGiftWrapShape,
 	unwrapGiftWrap,
 	unwrapSecrets,
+	validateGiftWrapEnvelope,
 	wrapSecrets,
 } from '../src/index';
 
@@ -471,6 +473,32 @@ describe('NIP-59 Gift Wrap', () => {
 			expect(latestByDTag.size).toBe(2);
 			expect(latestByDTag.get('proj|prod')?.secrets).toEqual({ KEY: 'new' });
 			expect(latestByDTag.get('proj|dev')?.secrets).toEqual({ KEY: 'dev' });
+		});
+	});
+
+	describe('F-01 poison-pill classification and outer shape pre-filtering', () => {
+		it('classifies deterministic NIP-44 crypto failures separately from signer uncertainty', () => {
+			expect(isNip44CryptoFailure(new Error('Invalid MAC'))).toBe(true);
+			expect(isNip44CryptoFailure(new Error('nip44_decrypt_failed: invalid padding'))).toBe(true);
+			expect(isNip44CryptoFailure(new Error('invalid payload size'))).toBe(true);
+			// Uncertain / transport / permission errors MUST fail safe (false)
+			expect(isNip44CryptoFailure(new Error('User denied permission'))).toBe(false);
+			expect(isNip44CryptoFailure(new Error('bunker request timed out'))).toBe(false);
+			expect(isNip44CryptoFailure(new Error('Invalid MAC (permission denied)'))).toBe(false);
+			expect(isNip44CryptoFailure(new Error('Unexpected signer internal error'))).toBe(false);
+		});
+
+		it('validates outer Gift Wrap envelope shape cheaply before remote decryption', () => {
+			const { event } = wrapSecrets({ API_KEY: 'v' }, privateKey, 'proj|dev');
+			expect(isValidOuterGiftWrapShape(event, publicKey)).toBe(true);
+			expect(isValidOuterGiftWrapShape(event, 'f'.repeat(64))).toBe(false);
+			expect(isValidOuterGiftWrapShape({ ...event, kind: 30078 }, publicKey)).toBe(false);
+			expect(isValidOuterGiftWrapShape({ ...event, tags: [['p', publicKey]] }, publicKey)).toBe(
+				false,
+			);
+			expect(isValidOuterGiftWrapShape({ ...event, content: 'not-base64!!!' }, publicKey)).toBe(
+				false,
+			);
 		});
 	});
 });

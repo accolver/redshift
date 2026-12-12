@@ -21,6 +21,25 @@ export interface ServeOptions {
  *   allows inline styles (needed for embedded UI), and WebSocket connections
  *   for relay communication
  */
+function sanitizeCspRelaySource(relay: string): string | null {
+	const trimmed = relay.trim();
+	if (!trimmed || /[\s;,"'<>\x00-\x1f\x7f]/.test(trimmed)) return null;
+	try {
+		const parsed = new URL(trimmed);
+		if (parsed.protocol !== 'wss:' && parsed.protocol !== 'ws:') return null;
+		if (parsed.username || parsed.password) return null;
+		if (parsed.protocol === 'ws:') {
+			const host = parsed.hostname.toLowerCase();
+			if (host !== 'localhost' && host !== '127.0.0.1' && host !== '::1' && host !== '[::1]') {
+				return null;
+			}
+		}
+		return trimmed;
+	} catch {
+		return null;
+	}
+}
+
 export function addSecurityHeaders(
 	headers: Headers,
 	isApiRoute: boolean,
@@ -31,11 +50,15 @@ export function addSecurityHeaders(
 	headers.set('X-Content-Type-Options', 'nosniff');
 	headers.set('X-XSS-Protection', '1; mode=block');
 	headers.set('Referrer-Policy', 'no-referrer');
-	const relayConnectSrc = [...new Set(relays)].join(' ');
+	const validRelays = relays
+		.map(sanitizeCspRelaySource)
+		.filter((relay): relay is string => relay !== null);
+	const relayConnectSrc = [...new Set(validRelays)].join(' ');
 	const nonceSource = scriptNonce ? ` 'nonce-${scriptNonce}'` : '';
+	const connectSrc = relayConnectSrc ? `'self' ${relayConnectSrc}` : `'self'`;
 	headers.set(
 		'Content-Security-Policy',
-		`default-src 'self'; script-src 'self'${nonceSource}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ${relayConnectSrc};`,
+		`default-src 'self'; script-src 'self'${nonceSource}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ${connectSrc};`,
 	);
 
 	// API routes should never be cached to prevent stale sensitive data
@@ -53,7 +76,12 @@ export function removeEmbeddedCspMeta(html: string) {
 }
 
 export function injectRuntimeConfig(html: string, nonce: string, relays: string[]) {
-	const serialized = JSON.stringify({ relays }).replaceAll('<', '\\u003c');
+	const serialized = JSON.stringify({ relays })
+		.replaceAll('<', '\\u003c')
+		.replaceAll('>', '\\u003e')
+		.replaceAll('&', '\\u0026')
+		.replaceAll('\u2028', '\\u2028')
+		.replaceAll('\u2029', '\\u2029');
 	const script = `<script nonce="${nonce}">globalThis.__REDSHIFT_RUNTIME_CONFIG__=${serialized};</script>`;
 	return html.includes('</head>')
 		? html.replace('</head>', `${script}</head>`)
@@ -411,6 +439,16 @@ function getNetworkAddress(): string {
  * Open the default browser to a URL.
  */
 function openBrowser(url: string): void {
+	let parsed: URL;
+	try {
+		parsed = new URL(url);
+	} catch {
+		return;
+	}
+	if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+		return;
+	}
+	const safeUrl = parsed.href;
 	const { spawn } = require('node:child_process');
 	const platform = process.platform;
 
@@ -418,16 +456,16 @@ function openBrowser(url: string): void {
 	let args: string[];
 	if (platform === 'darwin') {
 		cmd = 'open';
-		args = [url];
+		args = [safeUrl];
 	} else if (platform === 'win32') {
 		cmd = 'cmd';
-		args = ['/c', 'start', url];
+		args = ['/c', 'start', '""', safeUrl];
 	} else {
 		cmd = 'xdg-open';
-		args = [url];
+		args = [safeUrl];
 	}
 
-	const child = spawn(cmd, args, { stdio: 'ignore', detached: true });
+	const child = spawn(cmd, args, { stdio: 'ignore', detached: true, shell: false });
 	child.unref();
 	child.on('error', () => {
 		console.log(`Could not open browser automatically. Visit: ${url}`);

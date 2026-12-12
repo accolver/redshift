@@ -11,11 +11,12 @@ import { RateLimiter } from '../../src/lib/rate-limiter';
 import {
 	PublishQuorumError,
 	createRelayPool,
-	getUnavailableRelays,
-	mergePublishReports,
 	filterGiftWrapHistory,
 	filterGiftWraps,
 	getLatestByDTag,
+	getUnavailableRelays,
+	isValidNip42AuthTemplate,
+	mergePublishReports,
 	publishWithQuorum,
 } from '../../src/lib/relay';
 import type { NostrEvent } from '../../src/lib/types';
@@ -361,6 +362,72 @@ describe('Relay Module', () => {
 			expect((getLatestByDTag([lower, higher])['proj|env'] as NostrEvent | undefined)?.id).toBe(
 				lower.id,
 			);
+		});
+	});
+
+	describe('isValidNip42AuthTemplate', () => {
+		it('accepts a fresh kind 22242 template bound to the expected relay', () => {
+			const now = Math.floor(Date.now() / 1000);
+			expect(
+				isValidNip42AuthTemplate(
+					{
+						kind: 22242,
+						created_at: now,
+						tags: [
+							['relay', 'wss://relay.redshiftapp.com/'],
+							['challenge', 'challenge-token'],
+						],
+						content: '',
+					},
+					'wss://relay.redshiftapp.com',
+				),
+			).toBe(true);
+		});
+
+		it('rejects mismatched relays, wrong kinds, non-empty content, and stale timestamps', () => {
+			const now = Math.floor(Date.now() / 1000);
+			expect(
+				isValidNip42AuthTemplate(
+					{
+						kind: 22242,
+						created_at: now,
+						tags: [
+							['relay', 'wss://other.example/'],
+							['challenge', 'challenge-token'],
+						],
+						content: '',
+					},
+					'wss://relay.redshiftapp.com',
+				),
+			).toBe(false);
+			expect(
+				isValidNip42AuthTemplate(
+					{
+						kind: 1,
+						created_at: now,
+						tags: [
+							['relay', 'wss://relay.redshiftapp.com/'],
+							['challenge', 'challenge-token'],
+						],
+						content: '',
+					},
+					'wss://relay.redshiftapp.com',
+				),
+			).toBe(false);
+			expect(
+				isValidNip42AuthTemplate(
+					{
+						kind: 22242,
+						created_at: now - 3600,
+						tags: [
+							['relay', 'wss://relay.redshiftapp.com/'],
+							['challenge', 'challenge-token'],
+						],
+						content: '',
+					},
+					'wss://relay.redshiftapp.com',
+				),
+			).toBe(false);
 		});
 	});
 });

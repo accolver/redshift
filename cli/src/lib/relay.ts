@@ -7,11 +7,15 @@
  * with exponential backoff for transient failures.
  */
 
+import {
+	PerRelayObservationBudget,
+	RelayObservationBudget,
+	RelayObservationLimitError,
+} from '@redshift/crypto';
 import type { EventTemplate, VerifiedEvent } from 'nostr-tools/core';
-import { verifyEvent } from 'nostr-tools/pure';
 import type { Filter } from 'nostr-tools/filter';
 import { SimplePool } from 'nostr-tools/pool';
-import { RelayObservationBudget, RelayObservationLimitError } from '@redshift/crypto';
+import { verifyEvent } from 'nostr-tools/pure';
 import { normalizeRelayUrls } from './config';
 import { HISTORY_LIMITS, compareSecretVersions } from './crypto';
 import { RelayError } from './errors';
@@ -20,9 +24,9 @@ import {
 	RateLimiter,
 	executeWithQuorum,
 	getUnavailableTargets,
+	isPermanentError,
 	mergeQuorumReports,
 	parseNip20Reason,
-	isPermanentError,
 	withPublishBackoff,
 	withQueryBackoff,
 } from './rate-limiter';
@@ -172,9 +176,43 @@ function isByteIdenticalVerifiedEvent(candidate: NostrEvent, expected: NostrEven
 	);
 }
 
+export const MANAGED_RELAY_URL = 'wss://relay.redshiftapp.com/';
+
+function normalizeSingleRelayUrl(url: string): string | null {
+	try {
+		return normalizeRelayUrls([url], 'auth relay')[0] ?? null;
+	} catch {
+		return null;
+	}
+}
+
+const MAX_NIP42_AUTH_SKEW_SECONDS = 600;
+
+export function isValidNip42AuthTemplate(event: EventTemplate, expectedRelayUrl: string): boolean {
+	if (event.kind !== 22242 || event.content !== '' || !Array.isArray(event.tags)) return false;
+	if (!Number.isInteger(event.created_at)) return false;
+	const now = Math.floor(Date.now() / 1000);
+	if (Math.abs(event.created_at - now) > MAX_NIP42_AUTH_SKEW_SECONDS) return false;
+	const relayTags = event.tags.filter((tag) => tag[0] === 'relay');
+	const challengeTags = event.tags.filter((tag) => tag[0] === 'challenge');
+	if (relayTags.length !== 1 || challengeTags.length !== 1) return false;
+	const relayTag = relayTags[0]?.[1];
+	const challengeTag = challengeTags[0]?.[1];
+	if (!relayTag || !challengeTag || challengeTag.trim().length === 0) return false;
+	const normalizedTagRelay = normalizeSingleRelayUrl(relayTag);
+	const normalizedExpected = normalizeSingleRelayUrl(expectedRelayUrl);
+	return normalizedTagRelay !== null && normalizedTagRelay === normalizedExpected;
+}
+
 export interface RelayPoolOptions {
-	/** Sign a NIP-42 AUTH template when a relay challenges this client. */
+	/** Sign a NIP-42 AUTH template when an authorized relay challenges this client. */
 	authSigner?: (event: EventTemplate) => Promise<VerifiedEvent>;
+	/**
+	 * Relay URLs permitted to trigger automatic NIP-42 AUTH signing.
+	 * Defaults to the managed Redshift relay only so untrusted project relays
+	 * cannot induce unsolicited identity proofs.
+	 */
+	authRelays?: string[];
 	/** Deterministic transport seams for tests. */
 	publishRelay?: (relay: string, event: NostrEvent) => Promise<void>;
 	queryRelay?: (relay: string, filter: Filter, timeout: number) => Promise<NostrEvent[]>;
@@ -191,6 +229,13 @@ export interface RelayPoolOptions {
  */
 export function createRelayPool(relayUrls: string[], options: RelayPoolOptions = {}): RelayPool {
 	const normalizedRelayUrls = normalizeRelayUrls(relayUrls, 'relay pool');
+	const allowedAuthRelays = new Set<string>(
+		options.authRelays !== undefined
+			? options.authRelays.length > 0
+				? normalizeRelayUrls(options.authRelays, 'auth relay')
+				: []
+			: [MANAGED_RELAY_URL],
+	);
 	type AuthCapableSimplePoolConstructor = new (options?: {
 		automaticallyAuth?: (
 			relayUrl: string,
@@ -198,7 +243,26 @@ export function createRelayPool(relayUrls: string[], options: RelayPoolOptions =
 	}) => SimplePool;
 	const PoolConstructor = SimplePool as unknown as AuthCapableSimplePoolConstructor;
 	const pool = new PoolConstructor(
-		options.authSigner ? { automaticallyAuth: () => options.authSigner ?? null } : undefined,
+		options.authSigner
+			? {
+					automaticallyAuth: (relayUrl: string) => {
+						const normalized = normalizeSingleRelayUrl(relayUrl);
+						if (!normalized || !allowedAuthRelays.has(normalized)) {
+							return null;
+						}
+						const signer = options.authSigner!;
+						return async (event: EventTemplate) => {
+							if (!isValidNip42AuthTemplate(event, normalized)) {
+								throw new RelayError(
+									`Refused to sign invalid NIP-42 AUTH challenge for ${normalized}`,
+									'connect',
+								);
+							}
+							return signer(event);
+						};
+					},
+				}
+			: undefined,
 	);
 	const {
 		rateLimiter = defaultRateLimiter,
@@ -206,35 +270,34 @@ export function createRelayPool(relayUrls: string[], options: RelayPoolOptions =
 		enableRetry = true,
 	} = options;
 
-	const boundedQuery = (relays: string[], filter: Filter, timeout: number) =>
-		new Promise<NostrEvent[]>((resolve, reject) => {
-			const events: NostrEvent[] = [];
-			const budget = new RelayObservationBudget();
-			let subscription: { close(): void } | undefined;
-			let settled = false;
-			const finish = (error?: Error) => {
-				if (settled) return;
-				settled = true;
-				clearTimeout(deadline);
-				subscription?.close();
-				if (error) reject(error);
-				else resolve(events);
-			};
-			const deadline = setTimeout(
-				() => finish(new RelayError('Relay query timed out', 'query')),
-				timeout,
-			);
-			try {
-				subscription = pool.subscribeMany(
-					relays,
-					{
-						...filter,
-						limit: Math.min(
-							filter.limit ?? HISTORY_LIMITS.maxObservedEvents,
-							HISTORY_LIMITS.maxObservedEvents,
-						),
-					},
-					{
+	const boundedQuery = (relays: string[], filter: Filter, timeout: number) => {
+		const boundedFilter: Filter = {
+			...filter,
+			limit: Math.min(
+				filter.limit ?? HISTORY_LIMITS.maxObservedEvents,
+				HISTORY_LIMITS.maxObservedEvents,
+			),
+		};
+		if (relays.length <= 1) {
+			return new Promise<NostrEvent[]>((resolve, reject) => {
+				const events: NostrEvent[] = [];
+				const budget = new RelayObservationBudget();
+				let subscription: { close(): void } | undefined;
+				let settled = false;
+				const finish = (error?: Error) => {
+					if (settled) return;
+					settled = true;
+					clearTimeout(deadline);
+					subscription?.close();
+					if (error) reject(error);
+					else resolve(events);
+				};
+				const deadline = setTimeout(
+					() => finish(new RelayError('Relay query timed out', 'query')),
+					timeout,
+				);
+				try {
+					subscription = pool.subscribeMany(relays, boundedFilter, {
 						maxWait: timeout,
 						onevent(event) {
 							if (settled) return;
@@ -246,14 +309,115 @@ export function createRelayPool(relayUrls: string[], options: RelayPoolOptions =
 						},
 						oneose: () => finish(),
 						onclose: () => finish(new RelayError('Relay query closed before completion', 'query')),
-					},
-				);
-				// Test transports can deliver synchronously during subscription creation.
-				if (settled) subscription.close();
-			} catch (error) {
-				finish(error instanceof Error ? error : new Error('Relay query failed'));
+					});
+					// Test transports can deliver synchronously during subscription creation.
+					if (settled) subscription.close();
+				} catch (error) {
+					finish(error instanceof Error ? error : new Error('Relay query failed'));
+				}
+			});
+		}
+
+		// Multi-relay queries isolate each relay's observation budget so one flooded
+		// public relay is quarantined locally without locking out healthy relays.
+		return new Promise<NostrEvent[]>((resolve, reject) => {
+			const events: NostrEvent[] = [];
+			const perRelayBudget = new PerRelayObservationBudget(relays);
+			const subscriptions = new Map<string, { close(): void }>();
+			const completedRelays = new Set<string>();
+			const eoseRelays = new Set<string>();
+			let settled = false;
+
+			const closeAll = () => {
+				for (const sub of subscriptions.values()) {
+					try {
+						sub.close();
+					} catch {
+						// Ignore close errors
+					}
+				}
+				subscriptions.clear();
+			};
+
+			const finish = (error?: Error) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(deadline);
+				closeAll();
+				if (error) reject(error);
+				else resolve(events);
+			};
+
+			const maybeResolve = () => {
+				if (settled || completedRelays.size < relays.length) return;
+				if (eoseRelays.size > 0) {
+					finish();
+				} else if (perRelayBudget.allQuarantined()) {
+					finish(new RelayObservationLimitError());
+				} else {
+					finish(new RelayError('Relay query closed before completion', 'query'));
+				}
+			};
+
+			const markRelayDone = (relay: string, sawEose: boolean) => {
+				if (completedRelays.has(relay)) return;
+				completedRelays.add(relay);
+				if (sawEose && !perRelayBudget.isQuarantined(relay)) {
+					eoseRelays.add(relay);
+				}
+				const sub = subscriptions.get(relay);
+				if (sub) {
+					subscriptions.delete(relay);
+					try {
+						sub.close();
+					} catch {
+						// Ignore close errors
+					}
+				}
+				maybeResolve();
+			};
+
+			const deadline = setTimeout(() => {
+				if (eoseRelays.size > 0) finish();
+				else finish(new RelayError('Relay query timed out', 'query'));
+			}, timeout);
+
+			for (const relay of relays) {
+				if (settled) break;
+				try {
+					const sub = pool.subscribeMany([relay], boundedFilter, {
+						maxWait: timeout,
+						onevent(event) {
+							if (settled || completedRelays.has(relay)) return;
+							try {
+								const result = perRelayBudget.acceptFromRelay(relay, event);
+								if (result.quarantined || perRelayBudget.isQuarantined(relay)) {
+									markRelayDone(relay, false);
+									return;
+								}
+								if (result.accepted) events.push(event);
+							} catch (error) {
+								if (perRelayBudget.allQuarantined()) {
+									finish(error instanceof Error ? error : new Error('Invalid relay event'));
+								} else {
+									markRelayDone(relay, false);
+								}
+							}
+						},
+						oneose: () => markRelayDone(relay, true),
+						onclose: () => markRelayDone(relay, false),
+					});
+					if (settled || completedRelays.has(relay)) {
+						sub.close();
+					} else {
+						subscriptions.set(relay, sub);
+					}
+				} catch {
+					markRelayDone(relay, false);
+				}
 			}
 		});
+	};
 
 	const publishTo = async (
 		targetRelays: string[],

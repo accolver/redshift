@@ -1,7 +1,13 @@
 /** Setup Command - configure a validated project/environment context. */
 
 import { createInterface } from 'node:readline';
-import { getRelays, loadConfig, loadProjectConfig, saveProjectConfig } from '../lib/config';
+import {
+	getAuthRelays,
+	getRelays,
+	loadConfig,
+	loadProjectConfig,
+	saveProjectConfig,
+} from '../lib/config';
 import { ValidationError } from '../lib/errors';
 import { SecretManager } from '../lib/secret-manager';
 import type { RedshiftConfig } from '../lib/types';
@@ -9,7 +15,7 @@ import { validateAll, validateEnvironment, validateProjectId } from '../lib/vali
 import { requireAuth } from './login';
 
 interface SetupSecretManager {
-	connect(relays: string[]): void;
+	connect(relays: string[], options?: { authRelays?: string[] }): void;
 	listProjects(): Promise<string[]>;
 	listEnvironments(projectId: string): Promise<string[]>;
 	close(): Promise<void>;
@@ -63,7 +69,7 @@ export async function setupCommand(options: SetupOptions): Promise<void> {
 	try {
 		manager = options.secretManager ?? new SecretManager(auth.privateKey ?? auth.signer!);
 		if (!projectId || !environment) {
-			manager.connect(relays);
+			manager.connect(relays, { authRelays: await getAuthRelays() });
 			console.log('Redshift Setup');
 			console.log('==============\n');
 

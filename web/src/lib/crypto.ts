@@ -26,6 +26,8 @@ export {
 	paginateSecretHistory,
 	createTombstone,
 	isRedshiftSecretsEvent,
+	isNip44CryptoFailure,
+	isValidOuterGiftWrapShape,
 	getRedshiftSecretsFilter,
 	validateNsec,
 	validateNpub,

@@ -1,3 +1,4 @@
+import { getAuthRelays } from '../lib/config';
 import { createDTag } from '../lib/crypto';
 import { RecoveryError } from '../lib/errors';
 import {
@@ -25,7 +26,7 @@ export interface RecoveryOptions {
 interface RecoveryManager {
 	getPublicKey(): string;
 	unwrapWithMetadata(event: RecoveryRecord['event']): Promise<{ dTag: string }>;
-	connect(relays: string[]): void;
+	connect(relays: string[], options?: { authRelays?: string[] }): void;
 	retryPublication(event: RecoveryRecord['event'], relays: string[]): Promise<PublishReport>;
 	close(): Promise<void>;
 }
@@ -111,7 +112,10 @@ async function retryRecord(
 			if (record.report.accepted.length < record.report.required) process.exitCode = 1;
 			return;
 		}
-		manager.connect(record.report.outcomes.map(({ relay }) => relay));
+		manager.connect(
+			record.report.outcomes.map(({ relay }) => relay),
+			{ authRelays: await getAuthRelays() },
+		);
 		let retryReport: PublishReport;
 		try {
 			retryReport = await manager.retryPublication(record.event, unavailable);

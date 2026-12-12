@@ -1,5 +1,5 @@
-import { formatEnvLine, parseEnvFile } from '@redshift/crypto';
 import type { Secret } from '$lib/types/nostr';
+import { formatEnvLine, parseEnvFile } from '@redshift/crypto';
 
 /**
  * Export formats supported by Redshift
@@ -62,26 +62,52 @@ export function exportToYaml(secrets: Secret[]): string {
 	return secrets.map(({ key, value }) => `${key}: ${JSON.stringify(value)}`).join('\n');
 }
 
+const CSV_FORMULA_PREFIX = /^[ 	]*[=+\-@	\r]/;
+
+export interface CsvExportOptions {
+	/**
+	 * Prefix cells that begin with spreadsheet formula triggers (=, +, -, @, tab, CR)
+	 * with a leading single quote to mitigate CSV/formula injection when opened in
+	 * Excel, Google Sheets, or LibreOffice Calc.
+	 */
+	neutralizeFormulas?: boolean;
+}
+
+/**
+ * Neutralize leading spreadsheet formula triggers in a CSV cell value.
+ */
+export function neutralizeCsvFormula(value: string): string {
+	return CSV_FORMULA_PREFIX.test(value) ? `'${value}` : value;
+}
+
 /**
  * Escape a CSV value if needed
  */
-function escapeCsvValue(value: string): string {
-	if (value.includes(',') || value.includes('"') || value.includes('\n') || value.includes('\r')) {
+function escapeCsvValue(value: string, options?: CsvExportOptions): string {
+	const safeValue = options?.neutralizeFormulas ? neutralizeCsvFormula(value) : value;
+	if (
+		safeValue.includes(',') ||
+		safeValue.includes('"') ||
+		safeValue.includes('\n') ||
+		safeValue.includes('\r')
+	) {
 		// Escape quotes by doubling them
-		const escaped = value.replace(/"/g, '""');
+		const escaped = safeValue.replace(/"/g, '""');
 		return `"${escaped}"`;
 	}
-	return value;
+	return safeValue;
 }
 
 /**
  * Export secrets to CSV format with headers
  */
-export function exportToCsv(secrets: Secret[]): string {
+export function exportToCsv(secrets: Secret[], options?: CsvExportOptions): string {
 	const header = 'key,value';
 	if (secrets.length === 0) return header;
 
-	const rows = secrets.map(({ key, value }) => `${escapeCsvValue(key)},${escapeCsvValue(value)}`);
+	const rows = secrets.map(
+		({ key, value }) => `${escapeCsvValue(key, options)},${escapeCsvValue(value, options)}`,
+	);
 	return [header, ...rows].join('\n');
 }
 

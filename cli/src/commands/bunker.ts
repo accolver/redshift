@@ -5,7 +5,19 @@
  * L5: Journey-Validator - Local bunker pairing workflow
  */
 
-import { chmodSync, existsSync, mkdirSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+	constants,
+	chmodSync,
+	closeSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	openSync,
+	renameSync,
+	unlinkSync,
+	writeSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import { getConfigDir, getRelays } from '../lib/config';
@@ -59,13 +71,42 @@ function getBunkerConfigPath() {
 	if (!existsSync(dir)) {
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
 	}
+	const dirStats = lstatSync(dir);
+	if (dirStats.isSymbolicLink() || !dirStats.isDirectory()) {
+		throw new Error('Bunker config directory must be a real directory, not a symbolic link');
+	}
 	chmodSync(dir, 0o700);
 	return join(dir, BUNKER_CONFIG);
 }
 
 async function saveConfig(path: string, config: StoredBunkerPrototypeConfig): Promise<void> {
-	await Bun.write(path, JSON.stringify(config, null, 2));
-	chmodSync(path, 0o600);
+	if (existsSync(path)) {
+		const existing = lstatSync(path);
+		if (existing.isSymbolicLink() || !existing.isFile()) {
+			throw new Error('Bunker config file must be a regular file, not a symbolic link');
+		}
+	}
+	const payload = JSON.stringify(config, null, 2);
+	const tmpPath = `${path}.${randomBytes(8).toString('hex')}.tmp`;
+	const fd = openSync(
+		tmpPath,
+		constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+		0o600,
+	);
+	try {
+		writeSync(fd, payload, undefined, 'utf8');
+	} catch (error) {
+		closeSync(fd);
+		try {
+			unlinkSync(tmpPath);
+		} catch {
+			// Ignore cleanup failure
+		}
+		throw error;
+	}
+	closeSync(fd);
+	chmodSync(tmpPath, 0o600);
+	renameSync(tmpPath, path);
 }
 
 async function loadOrCreateConfig(

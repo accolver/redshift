@@ -1,4 +1,9 @@
-import { MAX_PRINCIPAL_SUBSCRIPTIONS, PUBKEY_RATE_LIMIT, REQ_RATE_LIMIT } from './config';
+import {
+	MAX_PREAUTH_HANDSHAKE_MS,
+	MAX_PRINCIPAL_SUBSCRIPTIONS,
+	PUBKEY_RATE_LIMIT,
+	REQ_RATE_LIMIT,
+} from './config';
 
 interface RateState {
 	tokens: number;
@@ -7,6 +12,15 @@ interface RateState {
 
 interface LeaseState {
 	entries: Record<string, number>;
+}
+
+interface PreAuthLeaseEntry {
+	expiresAt: number;
+	clientKey?: string;
+}
+
+interface PreAuthLeaseState {
+	entries: Record<string, PreAuthLeaseEntry | number>;
 }
 
 type QuotaAction =
@@ -23,11 +37,13 @@ interface QuotaRequest {
 	principal?: string;
 	sessionId?: string;
 	subscriptionId?: string;
+	clientKey?: string;
 }
 
 const SUBSCRIPTION_LEASE_MS = 60 * 60 * 1000;
-const PREAUTH_LEASE_MS = 10 * 60 * 1000;
+const PREAUTH_LEASE_MS = MAX_PREAUTH_HANDSHAKE_MS;
 const MAX_PREAUTH_CONNECTIONS = 500;
+const MAX_PREAUTH_PER_CLIENT = 10;
 
 function isQuotaRequest(value: unknown): value is QuotaRequest {
 	if (!value || typeof value !== 'object') return false;
@@ -69,7 +85,9 @@ export class PrincipalQuota implements DurableObject {
 					? this.releaseSession(request.principal, request.sessionId)
 					: false;
 			case 'reserve-preauth':
-				return request.sessionId ? this.reservePreAuth(request.sessionId) : false;
+				return request.sessionId
+					? this.reservePreAuth(request.sessionId, request.clientKey)
+					: false;
 			case 'release-preauth':
 				return request.sessionId ? this.releasePreAuth(request.sessionId) : false;
 		}
@@ -143,13 +161,29 @@ export class PrincipalQuota implements DurableObject {
 		});
 	}
 
-	private async reservePreAuth(sessionId: string) {
+	private async reservePreAuth(sessionId: string, clientKey?: string) {
 		return this.state.storage.transaction(async (transaction) => {
 			const key = 'preauth';
-			const state = (await transaction.get<LeaseState>(key)) ?? { entries: {} };
+			const state = (await transaction.get<PreAuthLeaseState>(key)) ?? { entries: {} };
 			const now = Date.now();
-			for (const [entry, expiresAt] of Object.entries(state.entries)) {
-				if (expiresAt <= now) delete state.entries[entry];
+			let clientActive = 0;
+			for (const [entry, raw] of Object.entries(state.entries)) {
+				const expiresAt = typeof raw === 'number' ? raw : raw.expiresAt;
+				if (expiresAt <= now) {
+					delete state.entries[entry];
+					continue;
+				}
+				if (
+					clientKey &&
+					entry !== sessionId &&
+					typeof raw !== 'number' &&
+					raw.clientKey === clientKey
+				) {
+					clientActive += 1;
+				}
+			}
+			if (clientKey && clientActive >= MAX_PREAUTH_PER_CLIENT) {
+				return false;
 			}
 			if (
 				!Object.prototype.hasOwnProperty.call(state.entries, sessionId) &&
@@ -157,7 +191,9 @@ export class PrincipalQuota implements DurableObject {
 			) {
 				return false;
 			}
-			state.entries[sessionId] = now + PREAUTH_LEASE_MS;
+			state.entries[sessionId] = clientKey
+				? { expiresAt: now + PREAUTH_LEASE_MS, clientKey }
+				: { expiresAt: now + PREAUTH_LEASE_MS };
 			await transaction.put(key, state);
 			return true;
 		});
@@ -165,7 +201,7 @@ export class PrincipalQuota implements DurableObject {
 
 	private async releasePreAuth(sessionId: string) {
 		return this.state.storage.transaction(async (transaction) => {
-			const state = await transaction.get<LeaseState>('preauth');
+			const state = await transaction.get<PreAuthLeaseState>('preauth');
 			if (!state) return true;
 			delete state.entries[sessionId];
 			await transaction.put('preauth', state);

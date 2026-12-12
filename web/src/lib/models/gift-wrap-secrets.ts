@@ -18,7 +18,9 @@ import {
 	type UnwrapResult,
 	compareSecretVersions,
 	createSecretHistoryObservation,
+	isNip44CryptoFailure,
 	isRedshiftSecretsEvent,
+	isValidOuterGiftWrapShape,
 	parseDTag,
 	unwrapGiftWrap,
 	unwrapGiftWrapWithSigner,
@@ -122,6 +124,14 @@ async function unwrapEvents(
 
 		let pending = pendingDecryptions.get(cacheKey);
 		if (!pending) {
+			if (!isValidOuterGiftWrapShape(event, owner)) {
+				if (decryptionCache.size >= HISTORY_LIMITS.maxObservedEvents) {
+					const oldest = decryptionCache.keys().next().value;
+					if (oldest !== undefined) decryptionCache.delete(oldest);
+				}
+				decryptionCache.set(cacheKey, null);
+				continue;
+			}
 			pending = (async () => {
 				try {
 					let result: UnwrapResult;
@@ -139,8 +149,10 @@ async function unwrapEvents(
 									return plaintext;
 								} catch (error) {
 									if (error instanceof DecryptionSessionEndedError) throw error;
-									// Every remote exception is uncertain. Shared crypto rejects malformed
-									// payload structure before invoking this callback.
+									// Deterministic NIP-44 crypto failures (e.g. Invalid MAC on an unsolicited
+									// kind-1059 event) must not brick secret reads. Transport, permission,
+									// timeout, and unknown signer errors still fail closed.
+									if (isNip44CryptoFailure(error)) throw error;
 									throw new RemoteSignerDecryptionError(error);
 								}
 							},

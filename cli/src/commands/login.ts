@@ -20,6 +20,7 @@ import {
 	formatBunkerPointer,
 	isValidBunkerUrl,
 	reconnectFromBunkerAuth,
+	sanitizeBunkerAuthUrl,
 } from '../lib/bunker';
 import {
 	type AuthResult,
@@ -171,8 +172,18 @@ export function validateBunkerArgSafety(bunkerUrl: string) {
 
 type StoreBunkerCredential = (clientKeyHex: string) => Promise<boolean>;
 
+function printBunkerAuthPrompt(url: string): void {
+	const safeUrl = sanitizeBunkerAuthUrl(url);
+	if (!safeUrl) {
+		console.log('\n⚠️  Bunker requested authentication with an unsafe or invalid URL (suppressed).');
+		return;
+	}
+	console.log('\n⚠️  Authentication required. Please visit:');
+	console.log(`   ${safeUrl}`);
+}
+
 export async function persistBunkerCredential(
-	bunkerPointer: Pick<BunkerAuth, 'bunkerPubkey' | 'relays'>,
+	bunkerPointer: Pick<BunkerAuth, 'bunkerPubkey' | 'relays' | 'userPubkey'>,
 	clientKeyHex: string,
 	storeCredential: StoreBunkerCredential = storeBunkerKeyInKeychain,
 ) {
@@ -188,6 +199,7 @@ export async function persistBunkerCredential(
 	await saveBunkerAuth({
 		bunkerPubkey: bunkerPointer.bunkerPubkey,
 		relays: bunkerPointer.relays,
+		...(bunkerPointer.userPubkey ? { userPubkey: bunkerPointer.userPubkey } : {}),
 	});
 }
 
@@ -197,10 +209,7 @@ async function loginWithBunker(bunkerUrl: string): Promise<void> {
 	let connection: Awaited<ReturnType<typeof connectToBunker>> | null = null;
 	try {
 		connection = await connectToBunker(bunkerUrl, {
-			onAuth: (url) => {
-				console.log('\n⚠️  Authentication required. Please visit:');
-				console.log(`   ${url}`);
-			},
+			onAuth: printBunkerAuthPrompt,
 		});
 		const npub = npubEncode(connection.userPubkey);
 		const clientKeyHex = Buffer.from(connection.clientSecretKey).toString('hex');
@@ -208,6 +217,7 @@ async function loginWithBunker(bunkerUrl: string): Promise<void> {
 			{
 				bunkerPubkey: connection.bunkerPointer.pubkey,
 				relays: connection.bunkerPointer.relays,
+				userPubkey: connection.userPubkey,
 			},
 			clientKeyHex,
 		);
@@ -254,6 +264,7 @@ async function loginWithNostrConnect(): Promise<void> {
 			{
 				bunkerPubkey: connection.bunkerPointer.pubkey,
 				relays: connection.bunkerPointer.relays,
+				userPubkey: connection.userPubkey,
 			},
 			clientKeyHex,
 		);
@@ -404,10 +415,7 @@ export async function requireAuth(): Promise<RequiredAuth> {
 		try {
 			const connection = await reconnectFromBunkerAuth(storedAuth.bunker, {
 				usePairingSecret: storedAuth.source === 'env',
-				onAuth: (url) => {
-					console.log('\n⚠️  Authentication required. Please visit:');
-					console.log(`   ${url}`);
-				},
+				onAuth: printBunkerAuthPrompt,
 			});
 			const signer = new BunkerSecretManager(connection, storedAuth.bunker.relays);
 			return {

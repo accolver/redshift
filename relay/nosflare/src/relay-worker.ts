@@ -395,26 +395,6 @@ async function hasPaidForRelay(pubkey: string, env: Env): Promise<boolean> {
 	}
 }
 
-async function savePaidPubkey(pubkey: string, env: Env): Promise<boolean> {
-	try {
-		const session = env.RELAY_DATABASE.withSession('first-primary');
-		await session
-			.prepare(`
-      INSERT INTO paid_pubkeys (pubkey, paid_at, amount_sats)
-      VALUES (?, ?, ?)
-      ON CONFLICT(pubkey) DO UPDATE SET
-        paid_at = excluded.paid_at,
-        amount_sats = excluded.amount_sats
-    `)
-			.bind(pubkey, Math.floor(Date.now() / 1000), RELAY_ACCESS_PRICE_SATS)
-			.run();
-		return true;
-	} catch (error) {
-		console.error(`Error saving paid pubkey ${pubkey}:`, error);
-		return false;
-	}
-}
-
 // Fetches kind 0 event from fallback relay
 function fetchEventFromFallbackRelay(pubkey: string): Promise<NostrEvent | null> {
 	return new Promise((resolve, reject) => {
@@ -2249,176 +2229,6 @@ function handleNIP05Request(url: URL): Response {
 	});
 }
 
-async function handleCheckPayment(request: Request, env: Env): Promise<Response> {
-	const url = new URL(request.url);
-	const pubkey = url.searchParams.get('pubkey');
-
-	if (!pubkey) {
-		return new Response(JSON.stringify({ error: 'Missing pubkey' }), {
-			status: 400,
-			headers: { 'Content-Type': 'application/json' },
-		});
-	}
-
-	const paid = await hasPaidForRelay(pubkey, env);
-
-	return new Response(JSON.stringify({ paid }), {
-		status: 200,
-		headers: {
-			'Content-Type': 'application/json',
-			'Access-Control-Allow-Origin': '*',
-		},
-	});
-}
-
-async function handlePaymentNotification(request: Request, env: Env): Promise<Response> {
-	if (request.method !== 'POST') {
-		return new Response('Method not allowed', { status: 405 });
-	}
-
-	const jsonHeaders = {
-		'Content-Type': 'application/json',
-		'Access-Control-Allow-Origin': '*',
-	};
-
-	try {
-		const url = new URL(request.url);
-		const npub = url.searchParams.get('npub');
-
-		if (!npub) {
-			return new Response(JSON.stringify({ error: 'Missing npub query parameter' }), {
-				status: 400,
-				headers: jsonHeaders,
-			});
-		}
-
-		// Parse request body for zap receipt
-		let body: { zapReceipt?: NostrEvent };
-		try {
-			body = (await request.json()) as { zapReceipt?: NostrEvent };
-		} catch {
-			return new Response(JSON.stringify({ error: 'Invalid JSON body' }), {
-				status: 400,
-				headers: jsonHeaders,
-			});
-		}
-
-		if (!body.zapReceipt) {
-			return new Response(JSON.stringify({ error: 'Missing zapReceipt in request body' }), {
-				status: 401,
-				headers: jsonHeaders,
-			});
-		}
-
-		const zapReceipt = body.zapReceipt;
-
-		// 1. Verify it's a kind 9735 zap receipt
-		if (zapReceipt.kind !== 9735) {
-			return new Response(JSON.stringify({ error: 'Invalid zap receipt: expected kind 9735' }), {
-				status: 401,
-				headers: jsonHeaders,
-			});
-		}
-
-		// 2. Verify the zap receipt has required fields
-		if (!zapReceipt.id || !zapReceipt.pubkey || !zapReceipt.sig) {
-			return new Response(
-				JSON.stringify({ error: 'Invalid zap receipt: missing id, pubkey, or sig' }),
-				{
-					status: 401,
-					headers: jsonHeaders,
-				},
-			);
-		}
-
-		// 3. Verify the zap receipt signature
-		const validSig = await verifyEventSignature(zapReceipt);
-		if (!validSig) {
-			return new Response(
-				JSON.stringify({ error: 'Invalid zap receipt: signature verification failed' }),
-				{
-					status: 401,
-					headers: jsonHeaders,
-				},
-			);
-		}
-
-		// 4. Verify the zap receipt's p tag references the relay's pubkey (payment was TO the relay)
-		const pTag = zapReceipt.tags.find((t: string[]) => t[0] === 'p');
-		if (!pTag || pTag[1] !== relayInfo.pubkey) {
-			return new Response(
-				JSON.stringify({
-					error: 'Invalid zap receipt: payment was not directed to this relay',
-				}),
-				{
-					status: 401,
-					headers: jsonHeaders,
-				},
-			);
-		}
-
-		// 5. Verify the zap receipt references the correct npub via the description tag
-		// The description tag contains the original kind 9734 zap request as JSON
-		const descriptionTag = zapReceipt.tags.find((t: string[]) => t[0] === 'description');
-		if (!descriptionTag || !descriptionTag[1]) {
-			return new Response(
-				JSON.stringify({ error: 'Invalid zap receipt: missing description tag' }),
-				{
-					status: 401,
-					headers: jsonHeaders,
-				},
-			);
-		}
-
-		let zapRequest: { pubkey?: string; tags?: string[][] };
-		try {
-			zapRequest = JSON.parse(descriptionTag[1]) as { pubkey?: string; tags?: string[][] };
-		} catch {
-			return new Response(
-				JSON.stringify({ error: 'Invalid zap receipt: malformed description tag' }),
-				{
-					status: 401,
-					headers: jsonHeaders,
-				},
-			);
-		}
-
-		// The zap request's pubkey is the sender (the npub who paid)
-		if (!zapRequest.pubkey || zapRequest.pubkey !== npub) {
-			return new Response(
-				JSON.stringify({
-					error: 'Invalid zap receipt: npub does not match zap request sender',
-				}),
-				{
-					status: 401,
-					headers: jsonHeaders,
-				},
-			);
-		}
-
-		// All checks passed - save the pubkey as paid
-		const success = await savePaidPubkey(npub, env);
-
-		return new Response(
-			JSON.stringify({
-				success,
-				message: success ? 'Payment recorded successfully' : 'Failed to save payment',
-			}),
-			{
-				status: success ? 200 : 500,
-				headers: jsonHeaders,
-			},
-		);
-	} catch (error) {
-		console.error('Error processing payment notification:', error);
-		return new Response(JSON.stringify({ error: 'Invalid request' }), {
-			status: 400,
-			headers: jsonHeaders,
-		});
-	}
-}
-
-// Multi-region DO selection logic with location hints
 async function getOptimalDO(
 	cf: CloudflareLocation | undefined,
 	env: Env,
@@ -2920,15 +2730,6 @@ export default {
 		try {
 			const url = new URL(request.url);
 
-			// Payment endpoints
-			if (request.method === 'POST' && url.searchParams.has('notify-zap') && PAY_TO_RELAY_ENABLED) {
-				return await handlePaymentNotification(request, env);
-			}
-
-			if (url.pathname === '/api/check-payment' && PAY_TO_RELAY_ENABLED) {
-				return await handleCheckPayment(request, env);
-			}
-
 			// Main endpoints
 			if (url.pathname === '/') {
 				if (request.headers.get('Upgrade') === 'websocket') {
@@ -2997,7 +2798,15 @@ export default {
 					console.log('Database size is within limits. No pruning needed.');
 				}
 			} else {
-				console.log('Database pruning is disabled.');
+				const currentSizeBytes = await getDatabaseSizeBytes(session);
+				const currentSizeGB = currentSizeBytes / (1024 * 1024 * 1024);
+				if (currentSizeGB >= DB_SIZE_THRESHOLD_GB) {
+					console.warn(
+						`Database size (${currentSizeGB.toFixed(2)} GB) reached threshold (${DB_SIZE_THRESHOLD_GB} GB); pruning is disabled to protect encrypted secrets.`,
+					);
+				} else {
+					console.log(`Database pruning is disabled. Current size: ${currentSizeGB.toFixed(2)} GB`);
+				}
 			}
 
 			// Run PRAGMA optimize (SQLite's intelligent optimization)

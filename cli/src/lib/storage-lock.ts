@@ -1,6 +1,6 @@
+import { Database } from 'bun:sqlite';
 import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
-import { Database } from 'bun:sqlite';
 import { RecoveryError, RedshiftError } from './errors';
 
 const mutexTails = new Map<string, Promise<void>>();
@@ -26,6 +26,16 @@ export async function acquireSqliteStorageLock(
 			await bootstrap.chmod(0o600);
 		} finally {
 			await bootstrap.close();
+		}
+		for (const sidecar of [`${lockPath}-wal`, `${lockPath}-shm`, `${lockPath}-journal`]) {
+			try {
+				const sidecarStat = await lstat(sidecar);
+				if (sidecarStat.isSymbolicLink() || !sidecarStat.isFile()) {
+					throw errorFactory('Storage lock sidecar must be a regular file');
+				}
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+			}
 		}
 		database = new Database(lockPath, { create: true, strict: true });
 		const reopened = await lstat(lockPath);

@@ -8,6 +8,7 @@
  * L4: Integration-Contractor - NIP-46 request/response contract
  */
 
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { ResilientSimplePool } from '@redshift/rate-limiter';
 import { nip44 } from 'nostr-tools';
 import type { Event, EventTemplate } from 'nostr-tools/core';
@@ -20,6 +21,17 @@ export const MAX_NIP46_EVENT_AGE_SECONDS = 600;
 export const MAX_NIP46_EVENT_CONTENT_BYTES = 128 * 1024;
 const MAX_NIP46_CONCURRENCY = 4;
 const MAX_NIP46_QUEUE = 64;
+const MAX_TRACKED_CLIENTS = 1024;
+const MAX_REPLAY_ENTRIES = 4096;
+const REPLAY_TTL_MS = 10 * 60 * 1000;
+const HEX_PUBKEY_RE = /^[0-9a-f]{64}$/;
+
+function safeCompareSecret(provided: string | undefined, expected: string): boolean {
+	if (typeof provided !== 'string') return false;
+	const a = createHash('sha256').update(provided, 'utf8').digest();
+	const b = createHash('sha256').update(expected, 'utf8').digest();
+	return timingSafeEqual(a, b);
+}
 
 export type Nip46Method =
 	| 'connect'
@@ -319,16 +331,50 @@ export function createNip46BunkerHandler(options: Nip46BunkerHandlerOptions): Ni
 	const sessions = new Set<string>();
 	const permissionsByClient = new Map<string, SessionPermissions>();
 	const requestWindows = new Map<string, { startedAt: number; count: number }>();
+	const seenRequestIds = new Map<string, number>();
 	let secretConsumedBy: string | null = null;
 
 	function consumeRequestCapacity(clientPubkey: string) {
 		const now = Date.now();
+		if (requestWindows.size >= MAX_TRACKED_CLIENTS && !requestWindows.has(clientPubkey)) {
+			for (const [key, entry] of requestWindows) {
+				if (now - entry.startedAt >= 60_000) requestWindows.delete(key);
+			}
+			while (requestWindows.size >= MAX_TRACKED_CLIENTS) {
+				const oldest = requestWindows.keys().next().value;
+				if (oldest === undefined) break;
+				requestWindows.delete(oldest);
+			}
+		}
 		const current = requestWindows.get(clientPubkey);
 		const window =
 			!current || now - current.startedAt >= 60_000 ? { startedAt: now, count: 0 } : current;
 		window.count++;
+		requestWindows.delete(clientPubkey);
 		requestWindows.set(clientPubkey, window);
 		return window.count <= MAX_NIP46_REQUESTS_PER_MINUTE;
+	}
+
+	function recordRequestId(clientPubkey: string, requestId: string): boolean {
+		const now = Date.now();
+		const key = `${clientPubkey}:${requestId}`;
+		const seenAt = seenRequestIds.get(key);
+		if (seenAt !== undefined && now - seenAt < REPLAY_TTL_MS) {
+			return false;
+		}
+		if (seenRequestIds.size >= MAX_REPLAY_ENTRIES) {
+			for (const [entryKey, ts] of seenRequestIds) {
+				if (now - ts >= REPLAY_TTL_MS) seenRequestIds.delete(entryKey);
+			}
+			while (seenRequestIds.size >= MAX_REPLAY_ENTRIES) {
+				const oldest = seenRequestIds.keys().next().value;
+				if (oldest === undefined) break;
+				seenRequestIds.delete(oldest);
+			}
+		}
+		seenRequestIds.delete(key);
+		seenRequestIds.set(key, now);
+		return true;
 	}
 
 	function requireSession(clientPubkey: string): Nip46Response | null {
@@ -385,6 +431,14 @@ export function createNip46BunkerHandler(options: Nip46BunkerHandlerOptions): Ni
 				if (!pubkey || plaintext === undefined) {
 					throw new Error('nip44_encrypt requires pubkey and plaintext');
 				}
+				if (!HEX_PUBKEY_RE.test(pubkey)) {
+					throw new Error('nip44_encrypt pubkey must be lowercase 64-hex');
+				}
+				if (pubkey !== userPubkey && pubkey !== clientPubkey) {
+					throw new Error(
+						'nip44_encrypt is only permitted for the user or connected client pubkey',
+					);
+				}
 				const conversationKey = nip44.v2.utils.getConversationKey(options.userSecretKey, pubkey);
 				return { id: request.id, result: nip44.v2.encrypt(plaintext, conversationKey) };
 			}
@@ -394,8 +448,16 @@ export function createNip46BunkerHandler(options: Nip46BunkerHandlerOptions): Ni
 				if (!pubkey || !ciphertext) {
 					throw new Error('nip44_decrypt requires pubkey and ciphertext');
 				}
+				if (!HEX_PUBKEY_RE.test(pubkey)) {
+					throw new Error('nip44_decrypt pubkey must be lowercase 64-hex');
+				}
 				const conversationKey = nip44.v2.utils.getConversationKey(options.userSecretKey, pubkey);
-				return { id: request.id, result: nip44.v2.decrypt(ciphertext, conversationKey) };
+				try {
+					return { id: request.id, result: nip44.v2.decrypt(ciphertext, conversationKey) };
+				} catch (error) {
+					const detail = error instanceof Error ? error.message : String(error);
+					throw new Error(`nip44_decrypt_failed: ${detail}`);
+				}
 			}
 			default:
 				return { id: request.id, error: `unsupported method: ${request.method}` };
@@ -427,6 +489,9 @@ export function createNip46BunkerHandler(options: Nip46BunkerHandlerOptions): Ni
 			if (!consumeRequestCapacity(clientPubkey)) {
 				return { id: request.id, error: 'rate-limited: too many NIP-46 requests' };
 			}
+			if (!recordRequestId(clientPubkey, request.id)) {
+				return { id: request.id, error: 'duplicate request id' };
+			}
 			if (!isSupportedMethod(request.method)) {
 				return { id: request.id, error: `unsupported method: ${request.method}` };
 			}
@@ -441,7 +506,7 @@ export function createNip46BunkerHandler(options: Nip46BunkerHandlerOptions): Ni
 					if (sessions.has(clientPubkey)) {
 						return { id: request.id, result: 'ack' };
 					}
-					if (providedSecret !== options.secret) {
+					if (!safeCompareSecret(providedSecret, options.secret)) {
 						return { id: request.id, error: 'invalid bunker secret' };
 					}
 					if (secretConsumedBy && secretConsumedBy !== clientPubkey) {
@@ -476,6 +541,7 @@ export function startNip46BunkerService(options: Nip46BunkerHandlerOptions): Nip
 	const pool = options.relayPool ?? (new ResilientSimplePool() as Nip46RelayPool);
 	const signerPubkey = handler.getSignerPublicKey();
 	const tasks = new BoundedTaskQueue(MAX_NIP46_CONCURRENCY, MAX_NIP46_QUEUE);
+	const seenEventIds = new Set<string>();
 	let closed = false;
 	let closePromise: Promise<void> | null = null;
 
@@ -488,8 +554,14 @@ export function startNip46BunkerService(options: Nip46BunkerHandlerOptions): Nip
 		{
 			onevent: (event) => {
 				if (closed) return;
+				if (seenEventIds.has(event.id)) return;
 				const transportError = validateNip46TransportEvent(event, signerPubkey);
 				if (transportError || !verifyEvent(event)) return;
+				if (seenEventIds.size >= MAX_REPLAY_ENTRIES) {
+					const oldest = seenEventIds.values().next().value;
+					if (oldest !== undefined) seenEventIds.delete(oldest);
+				}
+				seenEventIds.add(event.id);
 				return tasks
 					.run(async () => {
 						try {

@@ -6,7 +6,7 @@
 
 import { chmodSync } from 'node:fs';
 import { formatEnvLine, parseEnvFileDetailed } from '@redshift/crypto';
-import { getRelays, loadProjectConfig } from '../lib/config';
+import { getAuthRelays, getRelays, loadProjectConfig } from '../lib/config';
 import { ValidationError } from '../lib/errors';
 import { PublishQuorumError } from '../lib/relay';
 import { SecretManager, mergeSecrets, validateInjectableSecretName } from '../lib/secret-manager';
@@ -74,8 +74,9 @@ export async function secretsCommand(options: SecretsOptions): Promise<void> {
 
 	// Connect to relays
 	const relays = projectConfig?.relays || (await getRelays());
+	const authRelays = await getAuthRelays();
 	const manager = new SecretManager(auth.privateKey ?? auth.signer!);
-	manager.connect(relays);
+	manager.connect(relays, { authRelays });
 
 	try {
 		switch (options.subcommand) {

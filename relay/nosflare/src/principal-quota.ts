@@ -1,8 +1,16 @@
 import { RateLimiter, type RateLimiterConfig } from './types';
 
+const MAX_TRACKED_PRINCIPALS = 2048;
+const IDLE_LIMITER_TTL_MS = 10 * 60 * 1000;
+
+interface TrackedLimiter {
+	limiter: RateLimiter;
+	lastUsedAt: number;
+}
+
 export class PrincipalQuotaRegistry {
-	private readonly publishLimiters = new Map<string, RateLimiter>();
-	private readonly requestLimiters = new Map<string, RateLimiter>();
+	private readonly publishLimiters = new Map<string, TrackedLimiter>();
+	private readonly requestLimiters = new Map<string, TrackedLimiter>();
 	private readonly subscriptions = new Map<string, Set<string>>();
 
 	constructor(
@@ -47,15 +55,35 @@ export class PrincipalQuotaRegistry {
 	}
 
 	private getLimiter(
-		limiters: Map<string, RateLimiter>,
+		limiters: Map<string, TrackedLimiter>,
 		principal: string,
 		config: RateLimiterConfig,
 	) {
-		let limiter = limiters.get(principal);
-		if (!limiter) {
-			limiter = new RateLimiter(config.rate, config.capacity);
-			limiters.set(principal, limiter);
+		const now = Date.now();
+		const existing = limiters.get(principal);
+		if (existing) {
+			existing.lastUsedAt = now;
+			// Refresh insertion order for LRU eviction.
+			limiters.delete(principal);
+			limiters.set(principal, existing);
+			return existing.limiter;
 		}
-		return limiter;
+		if (limiters.size >= MAX_TRACKED_PRINCIPALS) {
+			const cutoff = now - IDLE_LIMITER_TTL_MS;
+			for (const [key, entry] of limiters) {
+				if (entry.lastUsedAt < cutoff) limiters.delete(key);
+			}
+			while (limiters.size >= MAX_TRACKED_PRINCIPALS) {
+				const oldest = limiters.keys().next().value;
+				if (oldest === undefined) break;
+				limiters.delete(oldest);
+			}
+		}
+		const entry: TrackedLimiter = {
+			limiter: new RateLimiter(config.rate, config.capacity),
+			lastUsedAt: now,
+		};
+		limiters.set(principal, entry);
+		return entry.limiter;
 	}
 }

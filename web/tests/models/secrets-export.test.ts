@@ -1,16 +1,17 @@
-import { parse as parseYamlDocument } from 'yaml';
-import { describe, it, expect } from 'vitest';
 import {
+	exportToCsv,
 	exportToEnv,
 	exportToJson,
 	exportToYaml,
-	exportToCsv,
+	neutralizeCsvFormula,
+	parseCsv,
 	parseEnv,
 	parseJson,
 	parseYaml,
-	parseCsv,
 } from '$lib/models/secrets-export';
 import type { Secret } from '$lib/types/nostr';
+import { describe, expect, it } from 'vitest';
+import { parse as parseYamlDocument } from 'yaml';
 
 describe('Secrets Export/Import', () => {
 	const testSecrets: Secret[] = [
@@ -377,6 +378,23 @@ describe('Secrets Export/Import', () => {
 				{ key: 'CRLF', value: 'line one\r\nline two' },
 			];
 			expect(parseCsv(exportToCsv(secrets))).toEqual(secrets);
+		});
+
+		it('neutralizes spreadsheet formula triggers when requested', () => {
+			expect(neutralizeCsvFormula('=CMD()')).toBe("'=CMD()");
+			expect(neutralizeCsvFormula('+1+2')).toBe("'+1+2");
+			expect(neutralizeCsvFormula('-1+2')).toBe("'-1+2");
+			expect(neutralizeCsvFormula('@SUM(A1)')).toBe("'@SUM(A1)");
+			expect(neutralizeCsvFormula('safe_value')).toBe('safe_value');
+			const csv = exportToCsv(
+				[
+					{ key: 'FORMULA', value: '=HYPERLINK("http://evil")' },
+					{ key: 'SAFE', value: 'ok' },
+				],
+				{ neutralizeFormulas: true },
+			);
+			expect(csv).toContain(`FORMULA,"'=HYPERLINK(""http://evil"")"`);
+			expect(csv).toContain('SAFE,ok');
 		});
 	});
 });

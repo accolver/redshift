@@ -43,6 +43,8 @@ export interface BunkerAuth {
 	bunkerPubkey: string;
 	/** Relay URLs for bunker communication */
 	relays: string[];
+	/** Expected user identity public key (hex) returned by the bunker */
+	userPubkey?: string;
 	/** Optional secret for reconnection */
 	secret?: string;
 	/** Runtime-only client secret key (hex encoded); never persisted in config */

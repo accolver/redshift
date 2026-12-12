@@ -13,7 +13,12 @@ export const RELAY_ACCESS_PRICE_SATS = 12121;
 // NIP-42 Authentication - required for recipient-scoped candidate access
 export const AUTH_REQUIRED = true;
 export const AUTH_TIMEOUT_MS = 600000; // 10 minutes
+export const MAX_PREAUTH_HANDSHAKE_MS = 30000; // 30 seconds to complete NIP-42 AUTH
 export const MAX_PRINCIPAL_SUBSCRIPTIONS = 100;
+export const MAX_MESSAGE_LENGTH = 524288;
+export const MAX_EVENT_TAGS = 100;
+export const MAX_CONTENT_LENGTH = 70000;
+export const MAX_TAG_VALUE_LENGTH = 1024;
 
 // Relay info
 export const relayInfo: RelayInfo = {
@@ -22,7 +27,7 @@ export const relayInfo: RelayInfo = {
 		'Development candidate; no Cloud subscription, retention guarantee, or SLA is launched.',
 	pubkey: 'aff03d8890c3d3031135d634fdeddeec652d76d828b2efbd3c5de430fc17e6b9',
 	contact: 'support@redshiftapp.com',
-	supported_nips: [1, 11, 40, 42, 59],
+	supported_nips: [1, 11, 42, 59],
 	software: 'https://github.com/Spl0itable/nosflare',
 	version: '8.0.0',
 	icon: 'https://redshiftapp.com/logo-dark.png',
@@ -30,11 +35,11 @@ export const relayInfo: RelayInfo = {
 	terms_of_service: 'https://redshiftapp.com/relay/terms-of-service',
 
 	limitation: {
-		max_message_length: 524288,
+		max_message_length: MAX_MESSAGE_LENGTH,
 		max_subscriptions: MAX_PRINCIPAL_SUBSCRIPTIONS,
 		max_limit: 1000,
-		max_event_tags: 100,
-		max_content_length: 70000,
+		max_event_tags: MAX_EVENT_TAGS,
+		max_content_length: MAX_CONTENT_LENGTH,
 		auth_required: AUTH_REQUIRED,
 		payment_required: PAY_TO_RELAY_ENABLED,
 		restricted_writes: true,
@@ -71,8 +76,9 @@ export const PUBKEY_RATE_LIMIT = { rate: 50 / 60000, capacity: 50 };
 export const REQ_RATE_LIMIT = { rate: 500 / 60000, capacity: 500 };
 export const excludedRateLimitKinds = new Set<number>([3, 10002]);
 
-// Database pruning
-export const DB_PRUNING_ENABLED = true;
+// Database pruning — disabled because kind 1059 is both the only allowed kind
+// and protected from indiscriminate FIFO deletion to prevent silent secret loss.
+export const DB_PRUNING_ENABLED = false;
 export const DB_SIZE_THRESHOLD_GB = 9;
 export const DB_PRUNE_BATCH_SIZE = 1000;
 export const DB_PRUNE_TARGET_GB = 8;

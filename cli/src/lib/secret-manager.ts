@@ -13,6 +13,8 @@ import {
 	compareSecretVersions,
 	createDTag,
 	createSecretHistoryObservation,
+	isNip44CryptoFailure,
+	isValidOuterGiftWrapShape,
 	parseDTag,
 	unwrapGiftWrap,
 	unwrapGiftWrapWithSigner,
@@ -166,9 +168,10 @@ export class SecretManager {
 	/**
 	 * Connect to relays
 	 */
-	connect(relayUrls: string[]): void {
+	connect(relayUrls: string[], options?: { authRelays?: string[] }): void {
 		if (this.pool) this.pool.close();
 		this.pool = this.options.createPool(relayUrls, {
+			...(options?.authRelays !== undefined ? { authRelays: options.authRelays } : {}),
 			authSigner: async (event) => {
 				if (this.privateKey) return finalizeEvent(event, this.privateKey);
 				if (!this.signer) throw new Error('No signer available for relay authentication');
@@ -258,8 +261,12 @@ export class SecretManager {
 			try {
 				return await this.signer!.nip44Decrypt(pubkey, ciphertext);
 			} catch (error) {
-				// Every remote exception is uncertain. Structural ciphertext errors are rejected
-				// inside unwrapGiftWrapWithSigner before this callback is invoked.
+				// Deterministic NIP-44 crypto failures (e.g. Invalid MAC on an unsolicited
+				// kind-1059 event from an untrusted sender) must not brick secret reads.
+				// Transport, permission, timeout, and unknown signer errors fail closed.
+				if (isNip44CryptoFailure(error)) {
+					throw error;
+				}
 				throw new SignerDecryptionError(error);
 			}
 		});
@@ -390,6 +397,10 @@ export class SecretManager {
 	private async getDecryptionEntry(giftWrap: NostrEvent): Promise<DecryptionCacheEntry | null> {
 		if (this.decryptionCache.has(giftWrap.id)) {
 			return this.decryptionCache.get(giftWrap.id) ?? null;
+		}
+		if (!isValidOuterGiftWrapShape(giftWrap, this.publicKey)) {
+			this.decryptionCache.set(giftWrap.id, null);
+			return null;
 		}
 		try {
 			const result = await this.unwrapWithMetadata(giftWrap);
@@ -564,25 +575,50 @@ const BLOCKED_CHILD_SECRET_NAMES = new Set([
 	...REDSHIFT_AUTH_VARIABLES,
 	'NODE_OPTIONS',
 	'NODE_PATH',
+	'NODE_EXTRA_CA_CERTS',
+	'BUN_OPTIONS',
+	'DENO_DIR',
 	'PYTHONPATH',
 	'PYTHONHOME',
 	'PYTHONSTARTUP',
+	'PYTHONUSERBASE',
+	'PYTHONWARNINGS',
 	'RUBYOPT',
 	'RUBYLIB',
 	'BASH_ENV',
 	'ENV',
+	'IFS',
+	'SHELLOPTS',
+	'PS4',
+	'ZDOTDIR',
+	'CDPATH',
+	'PROMPT_COMMAND',
 	'LD_PRELOAD',
 	'LD_LIBRARY_PATH',
+	'LD_AUDIT',
+	'LD_DEBUG',
+	'LD_CONFIG',
+	'GLIBC_TUNABLES',
+	'GCONV_PATH',
 	'DYLD_INSERT_LIBRARIES',
 	'DYLD_LIBRARY_PATH',
 	'DYLD_FRAMEWORK_PATH',
+	'DYLD_FORCE_FLAT_NAMESPACE',
+	'DYLD_SHARED_CACHE_DIR',
 	'PERL5OPT',
 	'PERL5LIB',
+	'JAVA_TOOL_OPTIONS',
+	'_JAVA_OPTIONS',
+	'JDK_JAVA_OPTIONS',
+	'GIT_SSH_COMMAND',
+	'GIT_EXEC_PATH',
+	'COMSPEC',
+	'PATHEXT',
 ]);
 
 export function validateInjectableSecretName(key: string): void {
 	const canonicalKey = key.toUpperCase();
-	if (BLOCKED_CHILD_SECRET_NAMES.has(canonicalKey)) {
+	if (BLOCKED_CHILD_SECRET_NAMES.has(canonicalKey) || canonicalKey.startsWith('BASH_FUNC_')) {
 		throw new ValidationError(
 			`Secret "${key}" is not allowed because ${canonicalKey} can expose Redshift authentication or alter runtime startup`,
 		);

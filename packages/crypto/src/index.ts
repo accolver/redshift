@@ -64,6 +64,7 @@ export {
 // Gift Wrap functions
 export {
 	MAX_RELAY_CONTENT_LENGTH,
+	PerRelayObservationBudget,
 	RelayObservationBudget,
 	RelayObservationLimitError,
 	measureRelayEvent,
@@ -76,6 +77,8 @@ export {
 	validateGiftWrapEnvelope,
 	createTombstone,
 	isRedshiftSecretsEvent,
+	isNip44CryptoFailure,
+	isValidOuterGiftWrapShape,
 	getRedshiftSecretsFilter,
 	toNostrEvent,
 	// Signer-based functions (for NIP-07/NIP-46)

@@ -91,4 +91,37 @@ describe('durable cross-region principal quota', () => {
 			).allowed,
 		).toBe(true);
 	});
+
+	it('caps pre-auth leases per client key so one client cannot exhaust global slots', async () => {
+		const quota = createQuota();
+		for (let index = 0; index < 10; index++) {
+			expect(
+				(
+					await apply(quota, {
+						action: 'reserve-preauth',
+						sessionId: `attacker-${index}`,
+						clientKey: '198.51.100.10',
+					})
+				).allowed,
+			).toBe(true);
+		}
+		expect(
+			(
+				await apply(quota, {
+					action: 'reserve-preauth',
+					sessionId: 'attacker-overflow',
+					clientKey: '198.51.100.10',
+				})
+			).allowed,
+		).toBe(false);
+		expect(
+			(
+				await apply(quota, {
+					action: 'reserve-preauth',
+					sessionId: 'legit-0',
+					clientKey: '203.0.113.20',
+				})
+			).allowed,
+		).toBe(true);
+	});
 });

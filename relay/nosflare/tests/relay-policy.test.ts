@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'bun:test';
+import { MAX_CONTENT_LENGTH, MAX_MESSAGE_LENGTH } from '../src/config';
 import {
 	authorizeEventWrite,
 	authorizeReadFilters,
 	getRedshiftRecipient,
 	normalizeAuthRelayUrl,
+	validateEventLimits,
+	validateMessageByteLength,
 } from '../src/relay-policy';
 import type { NostrEvent, NostrFilter } from '../src/types';
 
@@ -102,5 +105,27 @@ describe('managed relay policy', () => {
 		expect(normalizeAuthRelayUrl('https://relay.example')).toBeNull();
 		expect(normalizeAuthRelayUrl('wss://user:pass@relay.example')).toBeNull();
 		expect(normalizeAuthRelayUrl('wss://relay.example/?query=x')).toBeNull();
+	});
+
+	it('enforces declared message, content, and tag limits on Gift Wrap writes', () => {
+		expect(validateMessageByteLength(MAX_MESSAGE_LENGTH)).toBe(true);
+		expect(validateMessageByteLength(MAX_MESSAGE_LENGTH + 1)).toBe(false);
+
+		const oversizedContent = {
+			...event([
+				['p', principal],
+				['t', 'redshift-secrets'],
+			]),
+			content: 'x'.repeat(MAX_CONTENT_LENGTH + 1),
+		};
+		expect(validateEventLimits(oversizedContent).allowed).toBe(false);
+		expect(authorizeEventWrite(oversizedContent, principal).allowed).toBe(false);
+
+		const extraTagEvent = event([
+			['p', principal],
+			['t', 'redshift-secrets'],
+			['x', 'extra'],
+		]);
+		expect(authorizeEventWrite(extraTagEvent, principal).allowed).toBe(false);
 	});
 });

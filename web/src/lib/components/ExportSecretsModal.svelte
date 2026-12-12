@@ -31,6 +31,7 @@ interface Props {
 let { open = $bindable(), secrets, projectName, environmentName, onOpenChange }: Props = $props();
 
 let selectedFormat = $state<ExportFormat>('env');
+let neutralizeCsvFormulas = $state(true);
 let copied = $state(false);
 
 const formats: { value: ExportFormat; label: string; extension: string; description: string }[] = [
@@ -49,7 +50,7 @@ const exportedContent = $derived(() => {
 		case 'yaml':
 			return exportToYaml(secrets);
 		case 'csv':
-			return exportToCsv(secrets);
+			return exportToCsv(secrets, { neutralizeFormulas: neutralizeCsvFormulas });
 		default:
 			return '';
 	}
@@ -120,6 +121,12 @@ function handleOpenChange(value: boolean) {
 						</button>
 					{/each}
 				</div>
+				{#if selectedFormat === 'csv'}
+					<label class="flex cursor-pointer items-center gap-2 pt-1 text-xs text-muted-foreground">
+						<input type="checkbox" bind:checked={neutralizeCsvFormulas} class="rounded border-border" />
+						<span>Neutralize spreadsheet formulas (=, +, -, @) for Excel/Sheets safety</span>
+					</label>
+				{/if}
 			</div>
 
 			<!-- Preview -->

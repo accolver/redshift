@@ -8,13 +8,14 @@ import { describe, expect, it } from 'bun:test';
 import type { EventTemplate, VerifiedEvent } from 'nostr-tools/core';
 import type { BunkerPointer, BunkerSigner } from 'nostr-tools/nip46';
 import {
-	BunkerSecretManager,
 	type BunkerConnection,
+	BunkerSecretManager,
 	bunkerAuthToPointer,
 	createNostrConnectUri,
 	decodeClientSecretKey,
 	formatBunkerPointer,
 	isValidBunkerUrl,
+	validateBunkerRelayUrls,
 	withBunkerTimeout,
 } from '../../src/lib/bunker';
 
@@ -218,6 +219,24 @@ describe('Bunker Module', () => {
 
 			expect(formatted).toContain('wss://first.relay');
 			expect(formatted).not.toContain('wss://second.relay');
+		});
+	});
+
+	describe('validateBunkerRelayUrls', () => {
+		it('accepts valid wss:// and loopback ws:// relay URLs', () => {
+			expect(validateBunkerRelayUrls(['wss://relay.damus.io', 'ws://127.0.0.1:8080'])).toEqual([
+				'wss://relay.damus.io/',
+				'ws://127.0.0.1:8080/',
+			]);
+		});
+
+		it('rejects remote ws://, non-ws schemes, embedded credentials, and private IPs', () => {
+			expect(() => validateBunkerRelayUrls(['ws://evil.example.com'])).toThrow();
+			expect(() => validateBunkerRelayUrls(['https://evil.example.com'])).toThrow();
+			expect(() => validateBunkerRelayUrls(['wss://user:pass@relay.example.com'])).toThrow();
+			expect(() => validateBunkerRelayUrls(['wss://169.254.169.254/latest'])).toThrow();
+			expect(() => validateBunkerRelayUrls(['wss://10.0.0.1/'])).toThrow();
+			expect(() => validateBunkerRelayUrls([])).toThrow();
 		});
 	});
 });

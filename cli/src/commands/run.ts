@@ -5,7 +5,7 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { constants as osConstants } from 'node:os';
-import { getRelays, loadProjectConfig } from '../lib/config';
+import { getAuthRelays, getRelays, loadProjectConfig } from '../lib/config';
 import { ValidationError } from '../lib/errors';
 import { SecretManager, injectSecrets, isRedshiftAuthVariable } from '../lib/secret-manager';
 import { redactValue } from '../lib/validation';
@@ -135,8 +135,9 @@ export async function runCommand(options: RunOptions): Promise<number> {
 
 	const auth = await requireAuth();
 	const relays = projectConfig?.relays || (await getRelays());
+	const authRelays = await getAuthRelays();
 	const manager = new SecretManager(auth.privateKey ?? auth.signer!);
-	manager.connect(relays);
+	manager.connect(relays, { authRelays });
 
 	try {
 		console.error(`Fetching secrets for ${projectId}/${environment}...`);
@@ -178,8 +179,9 @@ export async function runDryCommand(options: RunOptions): Promise<void> {
 
 	const auth = await requireAuth();
 	const relays = projectConfig?.relays || (await getRelays());
+	const authRelays = await getAuthRelays();
 	const manager = new SecretManager(auth.privateKey ?? auth.signer!);
-	manager.connect(relays);
+	manager.connect(relays, { authRelays });
 
 	try {
 		const secrets = await manager.fetchSecrets(projectId, environment);

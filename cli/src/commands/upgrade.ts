@@ -6,20 +6,53 @@
  * L5: Journey-Validator - Seamless upgrade experience
  */
 
-import { chmodSync, copyFileSync, mkdirSync, renameSync, unlinkSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import {
+	constants,
+	chmodSync,
+	closeSync,
+	copyFileSync,
+	mkdirSync,
+	openSync,
+	realpathSync,
+	renameSync,
+	unlinkSync,
+	writeSync,
+} from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { VERSION } from '../version';
 
 const REPO = 'accolver/redshift';
 const BINARY_NAME = 'redshift';
 const RELEASE_WORKFLOW = `${REPO}/.github/workflows/release.yml`;
+const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
+const FETCH_TIMEOUT_MS = 30_000;
+const DOWNLOAD_TIMEOUT_MS = 60_000;
+
+function isLoopbackUrl(rawUrl: string): boolean {
+	try {
+		const parsed = new URL(rawUrl);
+		if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+		const host = parsed.hostname.toLowerCase();
+		return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+	} catch {
+		return false;
+	}
+}
+
+function isTestOverrideEnabled(): boolean {
+	// Read NODE_ENV dynamically so `bun build --compile` does not constant-fold it at build time.
+	const nodeEnvKey = ['NODE', 'ENV'].join('_');
+	const env = process.env as Record<string, string | undefined>;
+	return env[nodeEnvKey] === 'test' && env.REDSHIFT_ENABLE_TEST_OVERRIDES === '1';
+}
 
 function githubApiBase() {
-	if (
-		process.env.REDSHIFT_ENABLE_TEST_OVERRIDES === '1' &&
-		process.env.REDSHIFT_TEST_GITHUB_API_BASE
-	) {
-		return process.env.REDSHIFT_TEST_GITHUB_API_BASE.replace(/\/$/, '');
+	if (isTestOverrideEnabled() && process.env.REDSHIFT_TEST_GITHUB_API_BASE) {
+		const base = process.env.REDSHIFT_TEST_GITHUB_API_BASE.replace(/\/$/, '');
+		if (!isLoopbackUrl(base)) {
+			throw new Error('Test GitHub API override must target a loopback origin');
+		}
+		return base;
 	}
 	return 'https://api.github.com';
 }
@@ -40,6 +73,7 @@ async function fetchGitHubApi(path: string) {
 	const apiBase = githubApiBase();
 	return fetch(`${apiBase}${path}`, {
 		headers: githubApiHeaders(apiBase, process.env.GH_TOKEN || process.env.GITHUB_TOKEN),
+		signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
 	});
 }
 
@@ -57,26 +91,27 @@ interface GitHubRelease {
 }
 
 /**
- * Get the current binary path.
+ * Get the current binary path without trusting PATH lookup (which can be hijacked).
  */
 function getCurrentBinaryPath(): string {
-	// process.execPath gives us the path to the bun/node executable when running via bun
-	// For compiled binaries, we need to find where 'redshift' is installed
-	const binaryPath = process.argv[1];
+	const execPath = process.execPath;
+	const execName = basename(execPath).toLowerCase();
+	const isRuntimeInterpreter =
+		execName === 'bun' || execName === 'bun.exe' || execName === 'node' || execName === 'node.exe';
+	const argv1 = process.argv[1];
+	const isSourceScript = Boolean(
+		argv1 && (argv1.includes('node_modules') || argv1.endsWith('.ts') || argv1.endsWith('.js')),
+	);
 
-	// If running as compiled binary, argv[1] is the binary itself
-	if (binaryPath && !binaryPath.includes('node_modules') && !binaryPath.endsWith('.ts')) {
-		// Try to resolve the actual binary location
+	if (!isRuntimeInterpreter && !isSourceScript && execPath) {
 		try {
-			const result = Bun.spawnSync(['which', BINARY_NAME]);
-			const which = result.stdout.toString().trim();
-			if (which) return which;
+			return realpathSync(execPath);
 		} catch {
-			// Fall through
+			return execPath;
 		}
 	}
 
-	// Default locations
+	// Default locations when running from source
 	const homeDir = process.env.HOME || process.env.USERPROFILE || '';
 	return join(homeDir, '.local', 'bin', BINARY_NAME);
 }
@@ -150,17 +185,78 @@ async function fetchReleaseSourceDigest(tag: string) {
 }
 
 /**
- * Download a file from URL to a local path.
+ * Download a file from URL to a local path with protocol, timeout, and size bounds.
  */
-async function downloadFile(url: string, destPath: string): Promise<void> {
-	const response = await fetch(url);
+async function downloadFile(
+	url: string,
+	destPath: string,
+	maxBytes: number = MAX_DOWNLOAD_BYTES,
+): Promise<void> {
+	let parsed: URL;
+	try {
+		parsed = new URL(url);
+	} catch {
+		throw new Error('Invalid download URL');
+	}
+	const allowed =
+		parsed.protocol === 'https:' || (isTestOverrideEnabled() && isLoopbackUrl(parsed.href));
+	if (!allowed) {
+		throw new Error(`Refusing non-HTTPS download URL: ${parsed.protocol}`);
+	}
+
+	const response = await fetch(parsed.href, {
+		signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+	});
 
 	if (!response.ok) {
 		throw new Error(`Failed to download: ${response.statusText}`);
 	}
 
-	const buffer = await response.arrayBuffer();
-	await Bun.write(destPath, buffer);
+	const contentLengthHeader = response.headers.get('content-length');
+	if (contentLengthHeader) {
+		const declaredBytes = Number(contentLengthHeader);
+		if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+			throw new Error(`Download exceeds maximum allowed size (${maxBytes} bytes)`);
+		}
+	}
+
+	const fd = openSync(
+		destPath,
+		constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+		0o600,
+	);
+	let totalBytes = 0;
+	try {
+		if (response.body) {
+			const reader = response.body.getReader();
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				if (!value) continue;
+				totalBytes += value.byteLength;
+				if (totalBytes > maxBytes) {
+					await reader.cancel();
+					throw new Error(`Download exceeds maximum allowed size (${maxBytes} bytes)`);
+				}
+				writeSync(fd, value);
+			}
+		} else {
+			const buffer = new Uint8Array(await response.arrayBuffer());
+			if (buffer.byteLength > maxBytes) {
+				throw new Error(`Download exceeds maximum allowed size (${maxBytes} bytes)`);
+			}
+			writeSync(fd, buffer);
+		}
+	} catch (error) {
+		closeSync(fd);
+		try {
+			unlinkSync(destPath);
+		} catch {
+			// Ignore cleanup error
+		}
+		throw error;
+	}
+	closeSync(fd);
 }
 
 interface AttestationCommandResult {

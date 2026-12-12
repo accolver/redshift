@@ -11,10 +11,16 @@ import {
 	parseNip20Reason,
 	withPublishBackoff,
 } from '$lib/rate-limiter';
-import { DEFAULT_RELAYS as CRYPTO_DEFAULT_RELAYS, RelayObservationBudget } from '@redshift/crypto';
+import {
+	DEFAULT_RELAYS as CRYPTO_DEFAULT_RELAYS,
+	PerRelayObservationBudget,
+	RelayObservationBudget,
+} from '@redshift/crypto';
 import { EventStore } from 'applesauce-core';
+import { getSeenRelays } from 'applesauce-core/helpers';
 import { RelayPool, onlyEvents } from 'applesauce-relay';
 import type { EventTemplate, NostrEvent } from 'nostr-tools';
+import { verifyEvent } from 'nostr-tools/pure';
 import {
 	firstValueFrom,
 	last,
@@ -63,6 +69,33 @@ export const DEFAULT_RELAYS: string[] = [...CRYPTO_DEFAULT_RELAYS];
 // Managed relay for Cloud tier subscribers
 export const MANAGED_RELAY = 'wss://relay.redshiftapp.com';
 export const MANAGED_RELAY_API = 'https://relay.redshiftapp.com';
+const MANAGED_RELAY_ORIGIN = new URL(MANAGED_RELAY).origin;
+
+function isManagedRelayUrl(relayUrl: string): boolean {
+	try {
+		return new URL(relayUrl).origin === MANAGED_RELAY_ORIGIN;
+	} catch {
+		return relayUrl === MANAGED_RELAY;
+	}
+}
+
+function isValidManagedAuthTemplate(event: EventTemplate): boolean {
+	if (event.kind !== 22242 || event.content !== '') return false;
+	if (!Array.isArray(event.tags)) return false;
+	let hasChallenge = false;
+	for (const tag of event.tags) {
+		if (!Array.isArray(tag) || tag.length < 2) continue;
+		if (tag[0] === 'challenge' && typeof tag[1] === 'string' && tag[1].length > 0) {
+			hasChallenge = true;
+		}
+		if (tag[0] === 'relay') {
+			if (typeof tag[1] !== 'string' || !isManagedRelayUrl(tag[1])) {
+				return false;
+			}
+		}
+	}
+	return hasChallenge;
+}
 
 interface RuntimeRelayConfig {
 	relays?: unknown;
@@ -162,8 +195,9 @@ export async function syncSecretsToManagedRelay(): Promise<{ synced: number; err
 	let synced = 0;
 	let errors = 0;
 
-	// Get all gift-wrapped secrets (kind 1059) and Redshift app data (kind 30078)
-	const secretEvents = eventStore.database.getByFilters([{ kinds: [1059, REDSHIFT_KIND] }]);
+	// Only sync NIP-59 gift-wrapped secrets (kind 1059) to the managed relay.
+	// Plaintext kind 30078 project metadata is rejected by managed relay policy.
+	const secretEvents = eventStore.database.getByFilters([{ kinds: [1059] }]);
 
 	console.debug(`Syncing ${secretEvents.length} events to managed relay...`);
 
@@ -201,7 +235,9 @@ export function clearPaymentCache(): void {
 
 // Single EventStore instance for the entire app. Disconnect clears it in place so
 // shared model subscriptions remain bound to the same lifecycle-owned store.
+// Explicitly verify cryptographic event IDs and Schnorr signatures on every insertion.
 export const eventStore = new EventStore();
+eventStore.verifyEvent = verifyEvent;
 
 // Single RelayPool instance for the entire app
 export const relayPool = new RelayPool();
@@ -211,7 +247,7 @@ let activeSubscription: { unsubscribe: () => void } | null = null;
 let managedRelayAuthSubscription: Subscription | null = null;
 let connectionFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 let connectionGeneration = 0;
-let ingestionBudget = new RelayObservationBudget();
+let ingestionBudget = new PerRelayObservationBudget();
 
 function stopRelayIngestion() {
 	connectionGeneration += 1;
@@ -243,7 +279,14 @@ export function watchManagedRelayAuthentication(
 		if (!challenge || relay.authenticated || inFlight) return;
 		inFlight = true;
 		void relay
-			.authenticate({ signEvent: signAuthEvent })
+			.authenticate({
+				signEvent: async (template) => {
+					if (!isValidManagedAuthTemplate(template)) {
+						throw new Error('Refused to sign invalid NIP-42 AUTH template for managed relay');
+					}
+					return signAuthEvent(template);
+				},
+			})
 			.then((response) => {
 				if (!response.ok) throw new Error(response.message || 'Relay authentication rejected');
 			})
@@ -300,7 +343,8 @@ export function connectAndSync(pubkey: string, relays: string[] = DEFAULT_RELAYS
 	managedRelayAuthSubscription = null;
 
 	// Update relay state
-	const hasManagedAccess = relays.includes(MANAGED_RELAY);
+	const hasManagedAccess = relays.some((relay) => isManagedRelayUrl(relay));
+	ingestionBudget = new PerRelayObservationBudget(relays);
 	relayState = {
 		status: 'connecting',
 		connectedCount: 0,
@@ -311,11 +355,12 @@ export function connectAndSync(pubkey: string, relays: string[] = DEFAULT_RELAYS
 
 	// Subscribe to:
 	// 1. NIP-59 Gift Wrap events (kind 1059) with redshift-secrets type tag for encrypted secrets
-	// 2. Redshift events (Kind 30078) for project metadata
-	// 3. Profile events (Kind 0) for displaying user info
+	// 2. Redshift events (Kind 30078) for project metadata (public relays only)
+	// 3. Profile events (Kind 0) for displaying user info (public relays only)
 	if (hasManagedAccess) {
+		const managedRelayUrl = relays.find((relay) => isManagedRelayUrl(relay)) ?? MANAGED_RELAY;
 		managedRelayAuthSubscription = watchManagedRelayAuthentication(
-			relayPool.relay(MANAGED_RELAY),
+			relayPool.relay(managedRelayUrl),
 			async (template) => {
 				const { signEvent } = await import('./auth.svelte');
 				return signEvent(template);
@@ -337,40 +382,71 @@ export function connectAndSync(pubkey: string, relays: string[] = DEFAULT_RELAYS
 	const redshiftFilter = { kinds: [REDSHIFT_KIND], authors: [pubkey] };
 	const profileFilter = { kinds: [0], authors: [pubkey] };
 
-	activeSubscription = relayPool
-		.subscription(relays, [secretsFilter, redshiftFilter, profileFilter])
-		.pipe(onlyEvents())
-		.subscribe({
-			next: (event: NostrEvent) => {
-				if (generation !== connectionGeneration) return;
-				try {
-					if (!ingestionBudget.accept(event)) return;
-				} catch (error) {
-					// Never retain or display a partial snapshot as current state after overflow.
-					stopRelayIngestion();
-					console.error('Relay ingestion stopped:', error);
-					return;
-				}
-				eventStore.add(event);
+	const childSubs = new Map<string, { unsubscribe: () => void }>();
+	for (const relay of relays) {
+		// Managed relay policy strictly accepts only kind-1059 secret filters.
+		const filters = isManagedRelayUrl(relay)
+			? [secretsFilter]
+			: [secretsFilter, redshiftFilter, profileFilter];
+		const sub = relayPool
+			.subscription([relay], filters)
+			.pipe(onlyEvents())
+			.subscribe({
+				next: (event: NostrEvent) => {
+					if (generation !== connectionGeneration) return;
+					if (ingestionBudget.isQuarantined(relay)) return;
+					let result: { accepted: boolean; quarantined: boolean };
+					try {
+						result = ingestionBudget.acceptFromRelay(relay, event);
+					} catch (error) {
+						// Every configured relay exceeded the observation bound: fail closed.
+						stopRelayIngestion();
+						console.error('Relay ingestion stopped:', error);
+						return;
+					}
+					if (result.quarantined || ingestionBudget.isQuarantined(relay)) {
+						childSubs.get(relay)?.unsubscribe();
+						childSubs.delete(relay);
+						if (ingestionBudget.allQuarantined()) {
+							stopRelayIngestion();
+							console.error('Relay ingestion stopped: all relays exceeded observation budget');
+						} else {
+							console.warn(`Quarantined flooded relay ${relay}; continuing with remaining relays`);
+						}
+						return;
+					}
+					if (!result.accepted) return;
+					eventStore.add(event);
 
-				// Mark as connected once we receive any event
-				if (relayState.status !== 'connected') {
-					relayState = {
-						...relayState,
-						status: 'connected',
-						connectedCount: 1, // At least one relay delivered an event
-					};
-				}
-			},
-			error: (err) => {
-				if (generation !== connectionGeneration) return;
-				console.error('Relay subscription error:', err);
-				relayState = {
-					...relayState,
-					status: 'error',
-				};
-			},
-		});
+					// Mark as connected once we receive any event
+					if (relayState.status !== 'connected') {
+						relayState = {
+							...relayState,
+							status: 'connected',
+							connectedCount: 1, // At least one relay delivered an event
+						};
+					}
+				},
+				error: (err) => {
+					if (generation !== connectionGeneration) return;
+					console.error(`Relay subscription error (${relay}):`, err);
+					childSubs.delete(relay);
+					if (childSubs.size === 0) {
+						relayState = {
+							...relayState,
+							status: 'error',
+						};
+					}
+				},
+			});
+		childSubs.set(relay, sub);
+	}
+	activeSubscription = {
+		unsubscribe: () => {
+			for (const sub of childSubs.values()) sub.unsubscribe();
+			childSubs.clear();
+		},
+	};
 	if (generation !== connectionGeneration) activeSubscription.unsubscribe();
 
 	// Fallback timeout: if no events are received within 10 seconds,
@@ -397,7 +473,7 @@ export function connectAndSync(pubkey: string, relays: string[] = DEFAULT_RELAYS
  */
 export function disconnect(): void {
 	connectionGeneration += 1;
-	ingestionBudget = new RelayObservationBudget();
+	ingestionBudget = new PerRelayObservationBudget();
 	if (activeSubscription) {
 		activeSubscription.unsubscribe();
 		activeSubscription = null;
@@ -456,7 +532,7 @@ export async function refreshRedshiftEvents(pubkey: string) {
 	);
 	await rateLimiter.waitForSlot();
 	assertSession();
-	const queryBudget = new RelayObservationBudget();
+	const queryBudget = new PerRelayObservationBudget(targets);
 	const initial = {
 		events: [] as NostrEvent[],
 		ciphertextBytes: 0,
@@ -477,7 +553,10 @@ export async function refreshRedshiftEvents(pubkey: string) {
 				takeUntil(deadline),
 				scan((state, event) => {
 					assertSession();
-					if (!queryBudget.accept(event)) return state;
+					const seenRelays = getSeenRelays(event);
+					const sourceRelay = seenRelays?.values().next().value ?? targets[0] ?? 'default';
+					const result = queryBudget.acceptFromRelay(sourceRelay, event);
+					if (!result.accepted) return state;
 					const eventBytes = HISTORY_TEXT_ENCODER.encode(event.content).length;
 					if (
 						state.events.length >= HISTORY_LIMITS.maxObservedEvents ||
@@ -502,9 +581,9 @@ export async function refreshRedshiftEvents(pubkey: string) {
 		if (left.created_at !== right.created_at) return right.created_at - left.created_at;
 		return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
 	});
+	const refreshBudget = new RelayObservationBudget();
 	try {
-		// Reserve the entire batch before inserting it, including previous live-sync work.
-		for (const event of ordered) ingestionBudget.accept(event);
+		for (const event of ordered) refreshBudget.accept(event);
 	} catch (error) {
 		stopRelayIngestion();
 		throw error;
@@ -524,10 +603,17 @@ export async function publishEvent(
 	relays?: string[],
 	context?: PublicationContext,
 ): Promise<QuorumReport<string>> {
-	const targets = normalizePublicationRelayUrls(
-		relays ?? (relayState.relays.length > 0 ? relayState.relays : DEFAULT_RELAYS),
-	);
 	const recoverableSecretEvent = event.kind === 1059;
+	const rawTargets = relays ?? (relayState.relays.length > 0 ? relayState.relays : DEFAULT_RELAYS);
+	// Managed relay strictly accepts only kind-1059 encrypted Gift Wraps.
+	// Exclude it from default non-1059 metadata/deletion publications when public relays exist.
+	const scopedTargets =
+		!relays && !recoverableSecretEvent
+			? rawTargets.filter((relay) => !isManagedRelayUrl(relay))
+			: rawTargets;
+	const targets = normalizePublicationRelayUrls(
+		scopedTargets.length > 0 ? scopedTargets : rawTargets,
+	);
 	if (recoverableSecretEvent) {
 		const ownerPubkey = context?.ownerPubkey ?? eventOwner(event);
 		preparePublicationRecovery(event, targets, { ...context, ownerPubkey });

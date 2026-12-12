@@ -1,6 +1,8 @@
 import {
 	AUTH_REQUIRED,
 	AUTH_TIMEOUT_MS,
+	MAX_MESSAGE_LENGTH,
+	MAX_PREAUTH_HANDSHAKE_MS,
 	MAX_PRINCIPAL_SUBSCRIPTIONS,
 	PAY_TO_RELAY_ENABLED,
 	PUBKEY_RATE_LIMIT,
@@ -13,7 +15,12 @@ import {
 } from './config';
 import { isNostrEvent } from './event-verifier';
 import { PrincipalQuotaRegistry } from './principal-quota';
-import { authorizeEventWrite, authorizeReadFilters, normalizeAuthRelayUrl } from './relay-policy';
+import {
+	authorizeEventWrite,
+	authorizeReadFilters,
+	normalizeAuthRelayUrl,
+	validateMessageByteLength,
+} from './relay-policy';
 import { hasPaidForRelay, processEvent, queryEvents, verifyEventSignature } from './relay-worker';
 import {
 	type DOBroadcastRequest,
@@ -33,6 +40,7 @@ interface SessionAttachment {
 	host: string;
 	relayUrl: string;
 	doName: string;
+	connectedAt?: number;
 	authenticatedPubkey?: string;
 	hasPaid?: boolean;
 }
@@ -56,6 +64,7 @@ interface QuotaRequest {
 	principal?: string;
 	sessionId?: string;
 	subscriptionId?: string;
+	clientKey?: string;
 }
 
 // Maximum number of processed event entries to retain
@@ -158,13 +167,40 @@ export class RelayWebSocket implements DurableObject {
 			return;
 		}
 
+		// Close unauthenticated sockets that exceeded the NIP-42 handshake deadline
+		let hasPreAuthSockets = false;
+		if (AUTH_REQUIRED) {
+			for (const ws of activeWebSockets) {
+				const attachment = ws.deserializeAttachment() as SessionAttachment | null;
+				if (!attachment || attachment.authenticatedPubkey) continue;
+				const connectedAt = attachment.connectedAt ?? 0;
+				if (connectedAt > 0 && now - connectedAt >= MAX_PREAUTH_HANDSHAKE_MS) {
+					this.sessions.delete(attachment.sessionId);
+					await this.applyDurableQuota({
+						action: 'release-preauth',
+						sessionId: attachment.sessionId,
+					});
+					try {
+						ws.close(1008, 'Authentication timeout');
+					} catch {
+						// Socket already closed.
+					}
+				} else {
+					hasPreAuthSockets = true;
+				}
+			}
+		}
+
 		// Clean up processedEvents to prevent unbounded growth
 		this.cleanupProcessedEvents();
 
 		// If still active, schedule next cleanup check
-		const nextAlarm = now + this.IDLE_TIMEOUT;
+		const alarmDelay = hasPreAuthSockets
+			? Math.min(this.IDLE_TIMEOUT, MAX_PREAUTH_HANDSHAKE_MS)
+			: this.IDLE_TIMEOUT;
+		const nextAlarm = now + alarmDelay;
 		await this.state.storage.setAlarm(nextAlarm);
-		console.log(`Next alarm scheduled for DO ${this.doName} in ${this.IDLE_TIMEOUT}ms`);
+		console.log(`Next alarm scheduled for DO ${this.doName} in ${alarmDelay}ms`);
 	}
 
 	// Cleanup method to clear caches and sessions
@@ -613,7 +649,14 @@ export class RelayWebSocket implements DurableObject {
 			`${url.protocol === 'http:' ? 'ws:' : 'wss:'}//${host}${url.pathname}`,
 		);
 		if (!relayUrl) return new Response('Invalid relay URL', { status: 400 });
-		if (!(await this.applyDurableQuota({ action: 'reserve-preauth', sessionId }))) {
+		const clientKey = request.headers.get('cf-connecting-ip')?.trim() || undefined;
+		if (
+			!(await this.applyDurableQuota({
+				action: 'reserve-preauth',
+				sessionId,
+				...(clientKey ? { clientKey } : {}),
+			}))
+		) {
 			return new Response('Connection quota exceeded', { status: 429 });
 		}
 
@@ -641,6 +684,7 @@ export class RelayWebSocket implements DurableObject {
 			host,
 			relayUrl,
 			doName: this.doName,
+			connectedAt: Date.now(),
 		};
 		server.serializeAttachment(attachment);
 
@@ -722,6 +766,14 @@ export class RelayWebSocket implements DurableObject {
 
 		try {
 			let parsedMessage: unknown;
+			const byteLength =
+				typeof message === 'string'
+					? new TextEncoder().encode(message).byteLength
+					: message.byteLength;
+			if (!validateMessageByteLength(byteLength)) {
+				this.sendError(ws, `Message exceeds maximum length of ${MAX_MESSAGE_LENGTH} bytes`);
+				return;
+			}
 
 			if (typeof message === 'string') {
 				parsedMessage = JSON.parse(message);
@@ -740,6 +792,7 @@ export class RelayWebSocket implements DurableObject {
 				host: session.host,
 				relayUrl: session.relayUrl,
 				doName: this.doName,
+				connectedAt: attachment.connectedAt,
 				authenticatedPubkey: session.authenticatedPubkey,
 				hasPaid: attachment.hasPaid,
 			};
@@ -887,12 +940,8 @@ export class RelayWebSocket implements DurableObject {
 
 			const writeAuthorization = authorizeEventWrite(event, session.authenticatedPubkey);
 			if (!writeAuthorization.allowed) {
-				this.sendOK(
-					session.webSocket,
-					event.id,
-					false,
-					`auth-required: ${writeAuthorization.reason}`,
-				);
+				const prefix = session.authenticatedPubkey ? 'invalid' : 'auth-required';
+				this.sendOK(session.webSocket, event.id, false, `${prefix}: ${writeAuthorization.reason}`);
 				return;
 			}
 			const accountPrincipal = writeAuthorization.principal;

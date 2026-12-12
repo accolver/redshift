@@ -10,9 +10,9 @@ import { nip44 } from 'nostr-tools';
 import type { EventTemplate } from 'nostr-tools/core';
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import { createNip46BunkerHandler } from '../../src/lib/nip46-bunker';
+import type { RecoveryRecord } from '../../src/lib/publication-recovery';
 import { PublishQuorumError } from '../../src/lib/relay';
 import type { PublishReport, RelayPool } from '../../src/lib/relay';
-import type { RecoveryRecord } from '../../src/lib/publication-recovery';
 import {
 	SecretManager,
 	boundHistoryGiftWraps,
@@ -59,11 +59,12 @@ describe('SecretManager', () => {
 			method: 'connect',
 			params: [handler.getSignerPublicKey(), 'connect-secret'],
 		});
+		let nextRequestId = 0;
 		return {
 			getPublicKey: () => getPublicKey(userSecretKey),
 			signEvent: async (event: EventTemplate) => {
 				const response = await handler.handleRequest(clientPubkey, {
-					id: 'sign-1',
+					id: `sign-${++nextRequestId}`,
 					method: 'sign_event',
 					params: [JSON.stringify(event)],
 				});
@@ -72,7 +73,7 @@ describe('SecretManager', () => {
 			},
 			nip44Encrypt: async (pubkey: string, plaintext: string) => {
 				const response = await handler.handleRequest(clientPubkey, {
-					id: 'encrypt-1',
+					id: `encrypt-${++nextRequestId}`,
 					method: 'nip44_encrypt',
 					params: [pubkey, plaintext],
 				});
@@ -81,7 +82,7 @@ describe('SecretManager', () => {
 			},
 			nip44Decrypt: async (pubkey: string, ciphertext: string) => {
 				const response = await handler.handleRequest(clientPubkey, {
-					id: 'decrypt-1',
+					id: `decrypt-${++nextRequestId}`,
 					method: 'nip44_decrypt',
 					params: [pubkey, ciphertext],
 				});
@@ -598,6 +599,12 @@ describe('injectSecrets', () => {
 			'DYLD_FRAMEWORK_PATH',
 			'PERL5OPT',
 			'PERL5LIB',
+			'BUN_OPTIONS',
+			'NODE_EXTRA_CA_CERTS',
+			'LD_AUDIT',
+			'GLIBC_TUNABLES',
+			'IFS',
+			'PROMPT_COMMAND',
 		];
 
 		for (const key of blocked) {
