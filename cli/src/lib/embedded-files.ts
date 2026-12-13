@@ -7,7 +7,7 @@
  * allowing the CLI binary to serve the admin UI without external files.
  */
 
-export const EMBEDDED_SOURCE_DIGEST = "099c02dea8dd272d90b99543bc4636a4f5002d844a554701f19b2e30948324cc";
+export const EMBEDDED_SOURCE_DIGEST = "94bd596d4cdfd51dc1d645f68af6fe989f8fcae67afba7768852e2539caeb91e";
 
 export interface EmbeddedFile {
   contentType: string;
