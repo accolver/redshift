@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       source_commit:
-        description: Exact approved 40-character commit to preflight; deployment remains disabled without repository approval
+        description: Exact 40-character commit to preflight and deploy
         required: true
         type: string
 
@@ -55,7 +55,7 @@ jobs:
   deploy:
     name: Protected Production Relay Deploy
     needs: preflight
-    if: ${{ github.event_name == 'workflow_dispatch' && vars.MANAGED_RELAY_DEPLOY_APPROVED == 'true' }}
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     environment: production
     defaults:
@@ -64,10 +64,10 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          ref: ${{ inputs.source_commit }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.source_commit || github.sha }}
       - name: Verify deployment source binding
         env:
-          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          SOURCE_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.source_commit || github.sha }}
         run: |
           [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"

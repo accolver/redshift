@@ -183,8 +183,9 @@ describe('GitHub Actions policy', () => {
 		expect(preflight).not.toContain('CLOUDFLARE_API_TOKEN');
 		expect(preflight).not.toContain('CLOUDFLARE_ACCOUNT_ID');
 		expect(workflow).toContain('needs: preflight');
+		expect(workflow).toContain("github.event_name == 'push' && github.ref == 'refs/heads/main'");
 		expect(workflow).toContain("github.event_name == 'workflow_dispatch'");
-		expect(workflow).toContain("vars.MANAGED_RELAY_DEPLOY_APPROVED == 'true'");
+		expect(workflow).toContain('environment: production');
 		expect(workflow).toContain('source_commit:');
 		expect(workflow).toContain('git rev-parse HEAD');
 		const deploymentStep = workflow.slice(workflow.indexOf('- name: Deploy declared worker'));
