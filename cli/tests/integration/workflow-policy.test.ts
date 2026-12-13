@@ -145,7 +145,7 @@ describe('GitHub Actions policy', () => {
 		expect(release).toContain('platform: darwin/x64');
 		expect(release).toContain('platform: darwin/arm64');
 		expect(release).toContain('runner: macos-15-intel');
-		expect(release).toContain('runner: macos-14');
+		expect(release).toContain('runner: macos-15');
 		expect(release).toContain('tests/release/container-entrypoint.sh');
 		expect(release).toContain('needs.verify-published-macos.result');
 		expect(release).toContain('attestations: read');
