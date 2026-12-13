@@ -5,7 +5,7 @@ import layout from '../../src/routes/+layout.svelte?raw';
 import pageOptions from '../../src/routes/+page.ts?raw';
 import headers from '../../_headers?raw';
 import hooks from '../../src/hooks.server.ts?raw';
-import svelteConfig from '../../svelte.config.js?raw';
+import svelteConfig from '../../vite.config.ts?raw';
 import navbar from '../../src/lib/components/Navbar.svelte?raw';
 import adminPage from '../../src/routes/admin/projects/[slug]/[env]/+page.svelte?raw';
 

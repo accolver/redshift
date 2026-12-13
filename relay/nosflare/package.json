@@ -5,7 +5,8 @@
 	"type": "module",
 	"overrides": {
 		"sharp": "0.35.5",
-		"undici": "7.30.0"
+		"undici": "7.30.5",
+		"ws": "8.23.2"
 	},
 	"scripts": {
 		"build": "esbuild src/index.ts --bundle --outfile=worker.js --platform=neutral --target=es2020 --format=esm --minify=false --keep-names --external:node:*",

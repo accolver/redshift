@@ -1,6 +1,7 @@
 import type { AuthState, EventTemplate, ProfileMetadata, SignedEvent } from '$lib/types/nostr';
 import { ResilientSimplePool } from '@redshift/rate-limiter';
 import { getPublicKey, nip19 } from 'nostr-tools';
+import type { AbstractSimplePool } from 'nostr-tools/abstract-pool';
 import { type BunkerPointer, BunkerSigner, parseBunkerInput } from 'nostr-tools/nip46';
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure';
 import type { Subscription } from 'rxjs';
@@ -375,7 +376,9 @@ export async function connectWithBunker(
 		const pool = guardBunkerPool(new ResilientSimplePool());
 		let bunker: BunkerSigner | null = null;
 		try {
-			bunker = BunkerSigner.fromBunker(localSecretKey, bunkerPointer, { pool });
+			bunker = BunkerSigner.fromBunker(localSecretKey, bunkerPointer, {
+				pool: pool as unknown as AbstractSimplePool,
+			});
 
 			// Connect to the bunker (this may prompt user approval in the bunker app)
 			await bunker.connect();

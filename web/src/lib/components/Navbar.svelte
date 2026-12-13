@@ -1,5 +1,5 @@
 <script lang="ts">
-import { page } from '$app/stores';
+import { page } from '$app/state';
 import { Button } from '$lib/components/ui/button';
 
 const navLinks = [
@@ -10,7 +10,7 @@ const navLinks = [
 ];
 
 function isActive(href: string) {
-	return $page.url.pathname === href || $page.url.pathname.startsWith(href + '/');
+	return page.url.pathname === href || page.url.pathname.startsWith(href + '/');
 }
 </script>
 

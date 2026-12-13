@@ -18,7 +18,6 @@ const SOURCE_INPUTS = [
 	'web/src',
 	'web/static',
 	'web/package.json',
-	'web/svelte.config.js',
 	'web/vite.config.ts',
 	'packages/crypto/src',
 	'packages/rate-limiter/src',
