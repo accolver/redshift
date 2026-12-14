@@ -122,7 +122,7 @@ describe('UI, docs, and installer security hardening', () => {
 			// Trigger another copy, let microtask schedule timers, then unmount -> 30s timer must be cancelled
 			clipboardWriteText.mockClear();
 			await fireEvent.click(copyButton);
-			await Promise.resolve();
+			await vi.advanceTimersByTimeAsync(0);
 			expect(clipboardWriteText).toHaveBeenCalledTimes(1);
 			unmount();
 			await vi.advanceTimersByTimeAsync(35_000);
@@ -150,11 +150,11 @@ describe('UI, docs, and installer security hardening', () => {
 			// Close modal before getPrivateKey resolves
 			await rerender({ open: false, onOpenChange: vi.fn() });
 			resolveKey(rawKey);
-			await Promise.resolve();
-			await Promise.resolve();
 
 			// Key bytes must be zeroed and no AllGiftWrapSecretsModel subscription created
-			expect(rawKey.every((byte) => byte === 0)).toBe(true);
+			await vi.waitFor(() => {
+				expect(rawKey.every((byte) => byte === 0)).toBe(true);
+			});
 			expect(mockAllGiftWrapSecretsModel).not.toHaveBeenCalled();
 			unmount();
 		});
