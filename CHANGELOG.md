@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.15.1](https://github.com/accolver/redshift/compare/v0.15.0...v0.15.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* **ci:** await GlobalSearch key zeroing with vi.waitFor for V8 microtasks ([270b459](https://github.com/accolver/redshift/commit/270b459840996f5bdc8d56fcab316ab3afb0c5cd))
+* **security:** remediate all 112 security audit findings and 5 primitives ([6982ea2](https://github.com/accolver/redshift/commit/6982ea27855a126779d9f9366c4db3cd3b606abe))
+
 ## [0.15.0](https://github.com/accolver/redshift/compare/v0.14.4...v0.15.0) (2026-12-13)
 
 
