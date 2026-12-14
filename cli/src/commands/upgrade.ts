@@ -6,13 +6,15 @@
  * L5: Journey-Validator - Seamless upgrade experience
  */
 
+import { randomBytes } from 'node:crypto';
 import {
 	constants,
 	chmodSync,
 	closeSync,
-	copyFileSync,
+	fstatSync,
 	mkdirSync,
 	openSync,
+	readFileSync,
 	realpathSync,
 	renameSync,
 	unlinkSync,
@@ -25,8 +27,21 @@ const REPO = 'accolver/redshift';
 const BINARY_NAME = 'redshift';
 const RELEASE_WORKFLOW = `${REPO}/.github/workflows/release.yml`;
 const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
+const MAX_DOWNLOAD_REDIRECTS = 5;
 const FETCH_TIMEOUT_MS = 30_000;
 const DOWNLOAD_TIMEOUT_MS = 60_000;
+const STRICT_TAG_PATTERN = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const SHA_PATTERN = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+const REPORTED_VERSION_PATTERN = /^redshift v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/;
+const ALLOWED_GITHUB_DOWNLOAD_HOSTS = new Set([
+	'github.com',
+	'api.github.com',
+	'uploads.github.com',
+	'codeload.github.com',
+	'objects.githubusercontent.com',
+	'release-assets.githubusercontent.com',
+	'github-releases.githubusercontent.com',
+]);
 
 function isLoopbackUrl(rawUrl: string): boolean {
 	try {
@@ -82,12 +97,29 @@ export interface UpgradeOptions {
 	version?: string;
 }
 
-interface GitHubRelease {
+export interface GitHubRelease {
 	tag_name: string;
+	draft?: boolean;
+	prerelease?: boolean;
 	assets: Array<{
 		name: string;
 		browser_download_url: string;
 	}>;
+}
+
+export function validateReleaseTag(tag: string): string {
+	if (typeof tag !== 'string' || !STRICT_TAG_PATTERN.test(tag)) {
+		throw new Error(`Invalid release tag format: expected semver tag (e.g. v1.2.3)`);
+	}
+	return tag;
+}
+
+export function assertPublishedRelease(release: GitHubRelease): void {
+	if (release.draft !== false || release.prerelease !== false) {
+		throw new Error(
+			`Refusing to install draft or prerelease version (${release.tag_name}); only published stable releases are allowed.`,
+		);
+	}
 }
 
 /**
@@ -156,57 +188,143 @@ async function fetchLatestRelease(): Promise<GitHubRelease> {
 		throw new Error(`Failed to fetch latest release: ${response.statusText}`);
 	}
 
-	return response.json() as Promise<GitHubRelease>;
+	const release = (await response.json()) as GitHubRelease;
+	validateReleaseTag(release.tag_name);
+	assertPublishedRelease(release);
+	return release;
 }
 
 /**
  * Fetch a specific release by tag.
  */
-async function fetchReleaseByTag(tag: string): Promise<GitHubRelease> {
-	const response = await fetchGitHubApi(`/repos/${REPO}/releases/tags/${tag}`);
+export async function fetchReleaseByTag(tag: string): Promise<GitHubRelease> {
+	const validatedTag = validateReleaseTag(tag);
+	const response = await fetchGitHubApi(
+		`/repos/${REPO}/releases/tags/${encodeURIComponent(validatedTag)}`,
+	);
 
 	if (!response.ok) {
-		throw new Error(`Failed to fetch release ${tag}: ${response.statusText}`);
+		throw new Error(`Failed to fetch release ${validatedTag}: ${response.statusText}`);
 	}
 
-	return response.json() as Promise<GitHubRelease>;
+	const release = (await response.json()) as GitHubRelease;
+	validateReleaseTag(release.tag_name);
+	if (release.tag_name !== validatedTag) {
+		throw new Error(
+			`Release tag mismatch: requested ${validatedTag}, received ${release.tag_name}`,
+		);
+	}
+	assertPublishedRelease(release);
+	return release;
 }
 
-async function fetchReleaseSourceDigest(tag: string) {
-	const response = await fetchGitHubApi(`/repos/${REPO}/commits/${encodeURIComponent(tag)}`);
-	if (!response.ok) {
-		throw new Error(`Failed to resolve source digest for release ${tag}: ${response.statusText}`);
+interface GitRefResponse {
+	object?: {
+		type?: unknown;
+		sha?: unknown;
+	};
+}
+
+export async function fetchReleaseSourceDigest(tag: string): Promise<string> {
+	const validatedTag = validateReleaseTag(tag);
+	const refResponse = await fetchGitHubApi(
+		`/repos/${REPO}/git/ref/tags/${encodeURIComponent(validatedTag)}`,
+	);
+	if (!refResponse.ok) {
+		throw new Error(
+			`Failed to resolve tag ref for release ${validatedTag}: ${refResponse.statusText}`,
+		);
 	}
-	const commit = (await response.json()) as { sha?: unknown };
-	if (typeof commit.sha !== 'string' || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit.sha)) {
-		throw new Error(`Invalid source digest for release ${tag}`);
+	let current = (await refResponse.json()) as GitRefResponse;
+	for (let depth = 0; depth < 3; depth++) {
+		const objType = current.object?.type;
+		const objSha = current.object?.sha;
+		if (typeof objSha !== 'string' || !SHA_PATTERN.test(objSha)) {
+			throw new Error(`Invalid git object SHA for release tag ${validatedTag}`);
+		}
+		if (objType === 'commit') {
+			return objSha;
+		}
+		if (objType === 'tag') {
+			const tagResponse = await fetchGitHubApi(
+				`/repos/${REPO}/git/tags/${encodeURIComponent(objSha)}`,
+			);
+			if (!tagResponse.ok) {
+				throw new Error(
+					`Failed to dereference annotated tag ${validatedTag}: ${tagResponse.statusText}`,
+				);
+			}
+			current = (await tagResponse.json()) as GitRefResponse;
+			continue;
+		}
+		throw new Error(`Release tag ${validatedTag} does not point to a commit`);
 	}
-	return commit.sha;
+	throw new Error(`Release tag ${validatedTag} exceeded maximum tag dereference depth`);
+}
+
+export function validateDownloadUrl(rawUrl: string): URL {
+	let parsed: URL;
+	try {
+		parsed = new URL(rawUrl);
+	} catch {
+		throw new Error('Invalid download URL');
+	}
+	if (parsed.username || parsed.password) {
+		throw new Error('Refusing download URL with embedded credentials');
+	}
+	if (isTestOverrideEnabled() && isLoopbackUrl(parsed.href)) {
+		return parsed;
+	}
+	if (parsed.protocol !== 'https:') {
+		throw new Error(`Refusing non-HTTPS download URL: ${parsed.protocol}`);
+	}
+	const host = parsed.hostname.toLowerCase();
+	if (!ALLOWED_GITHUB_DOWNLOAD_HOSTS.has(host)) {
+		throw new Error(`Refusing download URL from untrusted host: ${host}`);
+	}
+	return parsed;
+}
+
+function isRedirectStatus(status: number): boolean {
+	return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
 }
 
 /**
- * Download a file from URL to a local path with protocol, timeout, and size bounds.
+ * Download a file from URL to a local path with protocol, host-allowlist,
+ * manual redirect validation, timeout, and size bounds.
  */
-async function downloadFile(
+export async function downloadFile(
 	url: string,
 	destPath: string,
 	maxBytes: number = MAX_DOWNLOAD_BYTES,
 ): Promise<void> {
-	let parsed: URL;
-	try {
-		parsed = new URL(url);
-	} catch {
-		throw new Error('Invalid download URL');
-	}
-	const allowed =
-		parsed.protocol === 'https:' || (isTestOverrideEnabled() && isLoopbackUrl(parsed.href));
-	if (!allowed) {
-		throw new Error(`Refusing non-HTTPS download URL: ${parsed.protocol}`);
+	let currentUrl = validateDownloadUrl(url).href;
+	let response: Response | null = null;
+
+	for (let hop = 0; hop <= MAX_DOWNLOAD_REDIRECTS; hop++) {
+		const res = await fetch(currentUrl, {
+			redirect: 'manual',
+			signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+		});
+		if (isRedirectStatus(res.status)) {
+			if (hop === MAX_DOWNLOAD_REDIRECTS) {
+				throw new Error(`Download exceeded maximum redirects (${MAX_DOWNLOAD_REDIRECTS})`);
+			}
+			const location = res.headers.get('location');
+			if (!location) {
+				throw new Error('Download redirect response is missing Location header');
+			}
+			const nextUrl = new URL(location, currentUrl).href;
+			currentUrl = validateDownloadUrl(nextUrl).href;
+			continue;
+		}
+		response = res;
+		break;
 	}
 
-	const response = await fetch(parsed.href, {
-		signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
-	});
+	if (!response) {
+		throw new Error('Failed to resolve download response');
+	}
 
 	if (!response.ok) {
 		throw new Error(`Failed to download: ${response.statusText}`);
@@ -261,17 +379,25 @@ async function downloadFile(
 
 interface AttestationCommandResult {
 	exitCode: number;
+	stdout?: { toString(): string };
 	stderr: { toString(): string };
 }
 
 type AttestationCommandRunner = (command: string[]) => AttestationCommandResult;
+
+export interface SmokeTestOptions {
+	expectedVersion?: string;
+	currentVersion?: string;
+	force?: boolean;
+	run?: AttestationCommandRunner;
+}
 
 export function verifyArtifactAttestation(
 	artifactPath: string,
 	sourceDigest: string,
 	run: AttestationCommandRunner = (command) => Bun.spawnSync(command),
 ): void {
-	if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sourceDigest)) {
+	if (!SHA_PATTERN.test(sourceDigest)) {
 		throw new Error('Invalid release source digest');
 	}
 	const result = run([
@@ -297,12 +423,39 @@ export function verifyArtifactAttestation(
 
 export function smokeTestDownloadedBinary(
 	artifactPath: string,
-	run: AttestationCommandRunner = (command) => Bun.spawnSync(command),
+	optionsOrRun: AttestationCommandRunner | SmokeTestOptions = (command) => Bun.spawnSync(command),
 ): void {
+	const opts: SmokeTestOptions =
+		typeof optionsOrRun === 'function' ? { run: optionsOrRun } : optionsOrRun;
+	const run = opts.run ?? ((command) => Bun.spawnSync(command));
 	const result = run([artifactPath, '--version']);
 	if (result.exitCode !== 0) {
 		const detail = result.stderr.toString().trim();
 		throw new Error(`Downloaded binary smoke test failed${detail ? `: ${detail}` : ''}`);
+	}
+	if (opts.expectedVersion !== undefined) {
+		const stdout = result.stdout?.toString().trim() ?? '';
+		const match = REPORTED_VERSION_PATTERN.exec(stdout);
+		if (!match?.[1]) {
+			throw new Error(
+				`Downloaded binary reported unexpected --version output: "${stdout.slice(0, 80)}"`,
+			);
+		}
+		const reportedVersion = match[1];
+		if (reportedVersion !== opts.expectedVersion) {
+			throw new Error(
+				`Downloaded binary version mismatch: expected v${opts.expectedVersion}, binary reported v${reportedVersion}`,
+			);
+		}
+		if (
+			!opts.force &&
+			opts.currentVersion &&
+			compareVersions(opts.currentVersion, reportedVersion) > 0
+		) {
+			throw new Error(
+				`Refusing silent downgrade from v${opts.currentVersion} to v${reportedVersion} without --force`,
+			);
+		}
 	}
 }
 
@@ -312,8 +465,40 @@ export interface AtomicReplacementOperations {
 	unlink(path: string): void;
 }
 
+function copyFileSafelyExclusive(source: string, destination: string): void {
+	const srcFd = openSync(source, constants.O_RDONLY | constants.O_NOFOLLOW);
+	let dstFd: number | null = null;
+	try {
+		const srcStat = fstatSync(srcFd);
+		if (!srcStat.isFile()) {
+			throw new Error('Installed binary must be a regular file');
+		}
+		const bytes = readFileSync(srcFd);
+		dstFd = openSync(
+			destination,
+			constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+			0o700,
+		);
+		writeSync(dstFd, bytes);
+	} catch (error) {
+		if (dstFd !== null) {
+			closeSync(dstFd);
+			dstFd = null;
+			try {
+				unlinkSync(destination);
+			} catch {
+				// Ignore cleanup error
+			}
+		}
+		throw error;
+	} finally {
+		closeSync(srcFd);
+		if (dstFd !== null) closeSync(dstFd);
+	}
+}
+
 const atomicReplacementOperations: AtomicReplacementOperations = {
-	copyFile: copyFileSync,
+	copyFile: copyFileSafelyExclusive,
 	rename: renameSync,
 	unlink: unlinkSync,
 };
@@ -327,7 +512,10 @@ export function replaceBinaryAtomically(
 	binaryPath: string,
 	operations: AtomicReplacementOperations = atomicReplacementOperations,
 ) {
-	const backupPath = `${binaryPath}.backup`;
+	const backupPath = join(
+		dirname(binaryPath),
+		`.${basename(binaryPath)}.backup-${randomBytes(8).toString('hex')}`,
+	);
 	let hasBackup = false;
 	try {
 		operations.copyFile(binaryPath, backupPath);
@@ -368,9 +556,20 @@ function getCurrentVersion(): string {
 
 /**
  * Extract version number from a tag name.
+ * Rejects path traversal or control characters.
  * Handles formats like: "v0.3.0", "redshift-v0.3.0", "vredshift-v0.3.0"
  */
 export function extractVersion(tagName: string): string {
+	if (
+		typeof tagName !== 'string' ||
+		tagName.length === 0 ||
+		tagName.includes('/') ||
+		tagName.includes('\\') ||
+		tagName.includes('..') ||
+		/[\x00-\x1f\x7f-\x9f]/.test(tagName)
+	) {
+		throw new Error('Invalid release tag name');
+	}
 	// Match version pattern: digits.digits.digits (with optional v prefix anywhere)
 	const match = tagName.match(/v?(\d+\.\d+\.\d+)/);
 	if (match?.[1]) {
@@ -451,11 +650,9 @@ export async function upgradeCommand(options: UpgradeOptions): Promise<void> {
 		const binaryPath = getCurrentBinaryPath();
 		const installDirectory = dirname(binaryPath);
 		mkdirSync(installDirectory, { recursive: true, mode: 0o700 });
-		// Keep the candidate on the destination filesystem so rename remains atomic.
-		const tempPath = join(
-			installDirectory,
-			`.${BINARY_NAME}-${latestVersion}-${crypto.randomUUID()}`,
-		);
+		// Keep the candidate on the destination filesystem so rename remains atomic,
+		// without interpolating untrusted release metadata into the filename.
+		const tempPath = join(installDirectory, `.${BINARY_NAME}-${crypto.randomUUID()}`);
 		temporaryPaths.add(tempPath);
 		console.log(`\nDownloading v${latestVersion}...`);
 		await downloadFile(asset.browser_download_url, tempPath);
@@ -491,7 +688,11 @@ export async function upgradeCommand(options: UpgradeOptions): Promise<void> {
 		// Make executable
 		chmodSync(tempPath, 0o755);
 		try {
-			smokeTestDownloadedBinary(tempPath);
+			smokeTestDownloadedBinary(tempPath, {
+				expectedVersion: latestVersion,
+				currentVersion,
+				force: options.force === true,
+			});
 			console.log('Downloaded binary smoke test passed.');
 		} catch (error) {
 			unlinkSync(tempPath);

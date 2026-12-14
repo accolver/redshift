@@ -59,21 +59,29 @@ describe('NIP-46 bounds', () => {
 		).toThrow('pairing secret is required');
 	});
 
-	it('rejects stale, oversized, and incorrectly addressed transport events', () => {
+	it('rejects stale, oversized, malformed-ciphertext, and incorrectly addressed transport events', () => {
 		const signerSecretKey = new Uint8Array(32).fill(1);
 		const clientSecretKey = new Uint8Array(32).fill(3);
 		const signerPubkey = getPublicKey(signerSecretKey);
 		const now = Math.floor(Date.now() / 1000);
+		const validCiphertext = encryptNip46Message(clientSecretKey, signerPubkey, {
+			id: 'ping-1',
+			method: 'ping',
+			params: [],
+		});
 		const event = finalizeEvent(
 			{
 				kind: NIP46_KIND,
 				created_at: now,
 				tags: [['p', signerPubkey]],
-				content: 'encrypted',
+				content: validCiphertext,
 			},
 			clientSecretKey,
 		);
 		expect(validateNip46TransportEvent(event, signerPubkey, now)).toBeNull();
+		expect(
+			validateNip46TransportEvent({ ...event, content: 'encrypted' }, signerPubkey, now),
+		).toContain('NIP-44');
 		expect(
 			validateNip46TransportEvent(
 				{ ...event, created_at: now - MAX_NIP46_EVENT_AGE_SECONDS - 1 },
@@ -133,12 +141,13 @@ describe('NIP-46 relay service', () => {
 		const signerPubkey = getPublicKey(signerSecretKey);
 		const clientPubkey = getPublicKey(clientSecretKey);
 		let onevent: ((event: Event) => void | Promise<void>) | null = null;
+		const subscribedRelays: string[][] = [];
 		const published: Event[] = [];
 		const relayPool: Nip46RelayPool = {
 			subscribeMany(relays, filter, handlers) {
-				expect(relays).toEqual(['wss://relay.test', 'wss://backup.test']);
+				subscribedRelays.push(relays);
 				expect(filter).toEqual({ kinds: [NIP46_KIND], '#p': [signerPubkey] });
-				onevent = handlers.onevent;
+				if (!onevent) onevent = handlers.onevent;
 				return { close() {} };
 			},
 			publish(relays, event) {
@@ -155,6 +164,7 @@ describe('NIP-46 relay service', () => {
 			secret: 'connect-secret',
 			relayPool,
 		});
+		expect(subscribedRelays).toEqual([['wss://relay.test'], ['wss://backup.test']]);
 		const requestContent = encryptNip46Message(clientSecretKey, signerPubkey, {
 			id: 'connect-1',
 			method: 'connect',

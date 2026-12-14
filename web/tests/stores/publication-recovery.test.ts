@@ -272,4 +272,56 @@ describe('browser publication recovery', () => {
 		expect(sessionStorage.getItem(PUBLICATION_RECOVERY_STORAGE_KEY)).toBeNull();
 		expect(sessionStorage.getItem('unrelated')).toBe('keep');
 	});
+
+	it('evicts unretryable quorum-succeeded notices before hitting the 256 KiB cap (X-4b244829d2)', () => {
+		// Create large ~90 KiB events where quorum succeeded (2/3 accepted, 1 permanently rejected)
+		const bigPayload = 'A'.repeat(90_000);
+		const first = signedEvent(bigPayload);
+		preparePublicationRecovery(first, ['wss://1.test', 'wss://2.test', 'wss://3.test'], {
+			ownerPubkey,
+			project: 'proj',
+			environment: 'dev',
+		});
+		finalizePublicationRecovery(first.id, report(first.id, ['accepted', 'accepted', 'rejected']));
+
+		const second = signedEvent(bigPayload);
+		preparePublicationRecovery(second, ['wss://1.test', 'wss://2.test', 'wss://3.test'], {
+			ownerPubkey,
+			project: 'proj',
+			environment: 'staging',
+		});
+		finalizePublicationRecovery(second.id, report(second.id, ['accepted', 'accepted', 'rejected']));
+
+		// Third ~90 KiB write would exceed 256 KiB if prior unretryable notices were retained
+		const third = signedEvent(bigPayload);
+		expect(() =>
+			preparePublicationRecovery(third, ['wss://1.test', 'wss://2.test', 'wss://3.test'], {
+				ownerPubkey,
+				project: 'proj',
+				environment: 'prod',
+			}),
+		).not.toThrow();
+		expect(getPublicationRecoveryRecord(third.id)).toBeDefined();
+	});
+
+	it('filters out individually expired records on restore without wiping valid pending records (X-4b244829d2)', () => {
+		const expiredEvent = signedEvent('expired-event');
+		const validEvent = signedEvent('valid-event');
+		preparePublicationRecovery(expiredEvent, ['wss://1.test'], { ownerPubkey });
+		preparePublicationRecovery(validEvent, ['wss://1.test'], { ownerPubkey });
+
+		const stored = JSON.parse(sessionStorage.getItem(PUBLICATION_RECOVERY_STORAGE_KEY) ?? '{}');
+		// Age only the first record past maxAgeMs (30 days)
+		const thirtyOneDaysAgo = Date.now() - 31 * 24 * 60 * 60 * 1000;
+		stored.records[0].createdAt = thirtyOneDaysAgo;
+		stored.records[0].updatedAt = thirtyOneDaysAgo;
+
+		clearPublicationRecovery();
+		sessionStorage.setItem(PUBLICATION_RECOVERY_STORAGE_KEY, JSON.stringify(stored));
+
+		restorePublicationRecovery(ownerPubkey);
+		expect(getPublicationRecoveryRecord(expiredEvent.id)).toBeUndefined();
+		expect(getPublicationRecoveryRecord(validEvent.id)).toBeDefined();
+		expect(getPublicationRecoveryState().error).toBeNull();
+	});
 });

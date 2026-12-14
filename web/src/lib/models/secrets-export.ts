@@ -1,5 +1,31 @@
 import type { Secret } from '$lib/types/nostr';
-import { formatEnvLine, parseEnvFile } from '@redshift/crypto';
+import {
+	formatEnvLine,
+	parseEnvFile,
+	validateSecretKey,
+	validateSecretValue,
+} from '@redshift/crypto';
+
+const VALID_EXPORT_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function assertValidImportSecret(key: string, value: string): void {
+	const keyResult = validateSecretKey(key);
+	if (!keyResult.valid) {
+		throw new Error(`Invalid secret key "${key}": ${keyResult.error ?? 'invalid syntax'}`);
+	}
+	const valueResult = validateSecretValue(value);
+	if (!valueResult.valid) {
+		throw new Error(`Invalid secret value for "${key}": ${valueResult.error ?? 'invalid value'}`);
+	}
+}
+
+function assertValidExportKey(key: string): void {
+	if (!VALID_EXPORT_KEY_PATTERN.test(key)) {
+		throw new Error(
+			`Invalid secret key "${key}": must start with a letter or underscore and contain only letters, numbers, and underscores`,
+		);
+	}
+}
 
 /**
  * Export formats supported by Redshift
@@ -33,9 +59,10 @@ export function exportToEnv(secrets: Secret[]): string {
 	if (secrets.length === 0) return '';
 
 	return secrets
-		.map(({ key, value }) =>
-			envNeedsQuoting(value) ? formatEnvLine(key, value) : `${key}=${value}`,
-		)
+		.map(({ key, value }) => {
+			assertValidExportKey(key);
+			return envNeedsQuoting(value) ? formatEnvLine(key, value) : `${key}=${value}`;
+		})
 		.join('\n');
 }
 
@@ -59,34 +86,54 @@ export function exportToJson(secrets: Secret[]): string {
  */
 export function exportToYaml(secrets: Secret[]): string {
 	if (secrets.length === 0) return '';
-	return secrets.map(({ key, value }) => `${key}: ${JSON.stringify(value)}`).join('\n');
+	return secrets
+		.map(({ key, value }) => {
+			const safeKey = VALID_EXPORT_KEY_PATTERN.test(key) ? key : JSON.stringify(key);
+			return `${safeKey}: ${JSON.stringify(value)}`;
+		})
+		.join('\n');
 }
 
-const CSV_FORMULA_PREFIX = /^[ 	]*[=+\-@	\r]/;
+// Match any leading control character (C0/C1 including \r, \n, \t, \f, \0) or any
+// formula trigger (=, +, -, @) preceded by arbitrary Unicode whitespace, BOM, or
+// control characters.
+const CSV_LEADING_UNSAFE =
+	/^[\s\uFEFF\u200B-\u200D\x00-\x1f\x7f-\x9f]*[=+\-@]|^[\x00-\x1f\x7f-\x9f]/;
+// Also neutralize formula triggers or control chars immediately following embedded newlines.
+const CSV_EMBEDDED_LINE_TRIGGER =
+	/(\r\n|\r|\n)([\s\uFEFF\u200B-\u200D\x00-\x1f\x7f-\x9f]*[=+\-@])/g;
 
 export interface CsvExportOptions {
 	/**
-	 * Prefix cells that begin with spreadsheet formula triggers (=, +, -, @, tab, CR)
+	 * Prefix cells (and embedded lines) that begin with spreadsheet formula triggers
+	 * (=, +, -, @, tab, CR, LF, control characters, or Unicode whitespace before triggers)
 	 * with a leading single quote to mitigate CSV/formula injection when opened in
-	 * Excel, Google Sheets, or LibreOffice Calc.
+	 * Excel, Google Sheets, or LibreOffice Calc. Defaults to true.
 	 */
 	neutralizeFormulas?: boolean;
 }
 
 /**
- * Neutralize leading spreadsheet formula triggers in a CSV cell value.
+ * Neutralize spreadsheet formula triggers and leading control characters in a CSV cell value.
  */
 export function neutralizeCsvFormula(value: string): string {
-	return CSV_FORMULA_PREFIX.test(value) ? `'${value}` : value;
+	let safe = value.replace(CSV_EMBEDDED_LINE_TRIGGER, "$1'$2");
+	if (CSV_LEADING_UNSAFE.test(safe)) {
+		safe = `'${safe}`;
+	}
+	return safe;
 }
 
 /**
- * Escape a CSV value if needed
+ * Escape a CSV value if needed. Quotes commas, semicolons, tabs, quotes, and newlines.
  */
 function escapeCsvValue(value: string, options?: CsvExportOptions): string {
-	const safeValue = options?.neutralizeFormulas ? neutralizeCsvFormula(value) : value;
+	const shouldNeutralize = options?.neutralizeFormulas ?? true;
+	const safeValue = shouldNeutralize ? neutralizeCsvFormula(value) : value;
 	if (
 		safeValue.includes(',') ||
+		safeValue.includes(';') ||
+		safeValue.includes('\t') ||
 		safeValue.includes('"') ||
 		safeValue.includes('\n') ||
 		safeValue.includes('\r')
@@ -121,7 +168,12 @@ export function exportToCsv(secrets: Secret[], options?: CsvExportOptions): stri
  */
 export function parseEnv(input: string): Secret[] {
 	const parsed = parseEnvFile(input);
-	return Object.entries(parsed).map(([key, value]) => ({ key, value }));
+	const secrets: Secret[] = [];
+	for (const [key, value] of Object.entries(parsed)) {
+		assertValidImportSecret(key, value);
+		secrets.push({ key, value });
+	}
+	return secrets;
 }
 
 /**
@@ -136,9 +188,11 @@ export function parseJson(input: string): Secret[] {
 
 	const secrets: Secret[] = [];
 	for (const [key, value] of Object.entries(parsed)) {
+		const stringValue = value === null ? 'null' : String(value);
+		assertValidImportSecret(key, stringValue);
 		secrets.push({
 			key,
-			value: value === null ? 'null' : String(value),
+			value: stringValue,
 		});
 	}
 
@@ -194,6 +248,7 @@ export function parseYaml(input: string): Secret[] {
 		}
 
 		if (key) {
+			assertValidImportSecret(key, value);
 			secrets.push({ key, value });
 		}
 	}
@@ -287,7 +342,11 @@ export function parseCsv(input: string): Secret[] {
 	for (const fields of records.slice(1)) {
 		if (fields.length !== 2) throw new Error('Invalid CSV: expected exactly two fields');
 		const key = fields[0];
-		if (key) secrets.push({ key, value: fields[1] ?? '' });
+		if (key) {
+			const value = fields[1] ?? '';
+			assertValidImportSecret(key, value);
+			secrets.push({ key, value });
+		}
 	}
 	return secrets;
 }

@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { chmod, link, lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { BACKUP_LIMITS } from '@redshift/crypto';
 import { getConfigDir } from './config';
@@ -46,6 +46,7 @@ export async function writeBackupArchive(
 				constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
 				0o600,
 			);
+			await handle.chmod(0o600);
 			await handle.writeFile(archive);
 			await handle.sync();
 			await handle.close();
@@ -67,7 +68,6 @@ export async function writeBackupArchive(
 				await unlink(tempPath);
 			}
 			finalInstalled = true;
-			await chmod(path, 0o600);
 			await syncParent();
 			if (backupCreated) {
 				markerHandle = await open(
@@ -136,6 +136,9 @@ export async function readBackupArchive(path: string): Promise<Uint8Array> {
 		try {
 			const entry = await handle.stat();
 			if (!entry.isFile()) throw new BackupError('Backup archive must be a regular file', 'read');
+			if (!isOwnedByCurrentUser(entry.uid)) {
+				throw new BackupError('Backup archive must be owned by the current user', 'read');
+			}
 			if ((entry.mode & 0o077) !== 0) {
 				throw new BackupError('Backup archive must use owner-only permissions', 'read');
 			}
@@ -180,7 +183,12 @@ async function createRollbackLink(
 	let linked = false;
 	try {
 		const entry = await handle.stat();
-		if (!entry.isFile() || entry.dev !== expectedDevice || entry.ino !== expectedInode) {
+		if (
+			!entry.isFile() ||
+			!isOwnedByCurrentUser(entry.uid) ||
+			entry.dev !== expectedDevice ||
+			entry.ino !== expectedInode
+		) {
 			throw new BackupError('Backup destination changed before replacement', 'write');
 		}
 		await handle.chmod(0o600);
@@ -211,6 +219,9 @@ async function inspectDestination(path: string) {
 	if (!entry) return null;
 	if (!entry.isFile() || entry.isSymbolicLink()) {
 		throw new BackupError('Backup destination must be a regular file', 'write');
+	}
+	if (!isOwnedByCurrentUser(entry.uid)) {
+		throw new BackupError('Backup destination must be owned by the current user', 'write');
 	}
 	return entry;
 }
@@ -272,6 +283,9 @@ async function inspectOptionalArtifact(path: string, label: string, operation: '
 	if (!entry.isFile() || entry.isSymbolicLink() || (entry.mode & 0o077) !== 0) {
 		throw new BackupError(`Backup ${label} state must be a regular owner-only file`, operation);
 	}
+	if (!isOwnedByCurrentUser(entry.uid)) {
+		throw new BackupError(`Backup ${label} state must be owned by the current user`, operation);
+	}
 	return entry;
 }
 
@@ -311,8 +325,40 @@ async function syncDirectory(path: string) {
 
 async function ensureBackupLockDirectory() {
 	const path = getConfigDir();
-	await mkdir(path, { recursive: true, mode: 0o700 });
-	await chmod(path, 0o700);
+	const existing = await lstat(path).catch((error: unknown) => {
+		if (hasErrorCode(error, 'ENOENT')) return null;
+		throw new BackupError('Failed to inspect backup lock directory', 'write', error);
+	});
+	if (existing) {
+		if (existing.isSymbolicLink() || !existing.isDirectory()) {
+			throw new BackupError('Backup lock directory must be a regular directory', 'write');
+		}
+		if (!isOwnedByCurrentUser(existing.uid)) {
+			throw new BackupError('Backup lock directory must be owned by the current user', 'write');
+		}
+	} else {
+		await mkdir(path, { recursive: true, mode: 0o700 });
+	}
+	const handle = await open(
+		path,
+		constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+	);
+	try {
+		const stat = await handle.stat();
+		if (!stat.isDirectory() || !isOwnedByCurrentUser(stat.uid)) {
+			throw new BackupError(
+				'Backup lock directory must be a regular directory owned by the current user',
+				'write',
+			);
+		}
+		await handle.chmod(0o700);
+	} finally {
+		await handle.close();
+	}
+}
+
+function isOwnedByCurrentUser(uid: number) {
+	return typeof process.getuid !== 'function' || uid === process.getuid();
 }
 
 function rollbackPath(path: string) {

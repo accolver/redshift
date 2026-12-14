@@ -1,6 +1,10 @@
 /// <reference types="@testing-library/jest-dom" />
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+const { mockIngestionHalted } = vi.hoisted(() => ({
+	mockIngestionHalted: { halted: false, reason: null as string | null },
+}));
+
 // Mock the nostr.svelte module before importing the projects store
 vi.mock('$lib/stores/nostr.svelte', () => {
 	const { EventStore } = require('applesauce-core');
@@ -12,6 +16,8 @@ vi.mock('$lib/stores/nostr.svelte', () => {
 		REDSHIFT_KIND: 30078,
 		getProjectDTag: (projectId: string) => projectId,
 		DEFAULT_RELAYS: ['wss://relay.test.com'],
+		isRelayIngestionHalted: () => mockIngestionHalted.halted,
+		getRelayIngestionHaltReason: () => mockIngestionHalted.reason,
 	};
 });
 
@@ -56,6 +62,9 @@ import { publishSecretTombstone } from '$lib/stores/secrets.svelte';
 describe('Projects Store (Applesauce)', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		mockIngestionHalted.halted = false;
+		mockIngestionHalted.reason = null;
+		eventStore.removeByFilters({});
 		vi.mocked(publishSecretTombstone).mockResolvedValue({ id: 'tombstone' } as never);
 		vi.mocked(publishEvent).mockResolvedValue(undefined as never);
 		// Reset the store state before each test
@@ -190,13 +199,49 @@ describe('Projects Store (Applesauce)', () => {
 			);
 		});
 
-		it('tombstones every project environment before metadata deletion', async () => {
+		it('tombstones every project environment before metadata deletion and deletes only prior event IDs', async () => {
+			const now = Math.floor(Date.now() / 1000);
+			const priorEventId = '11'.repeat(32);
+			eventStore.database.add({
+				kind: 30078,
+				created_at: now - 10,
+				tags: [['d', project.id]],
+				content: JSON.stringify({
+					type: 'project',
+					slug: project.slug,
+					displayName: project.displayName,
+				}),
+				id: priorEventId,
+				pubkey: 'test-pubkey-123',
+				sig: '22'.repeat(64),
+			});
 			getProjectsState().projects = [project];
 			await deleteProject(project.id);
 			expect(publishSecretTombstone).toHaveBeenNthCalledWith(1, project.slug, 'dev');
 			expect(publishSecretTombstone).toHaveBeenNthCalledWith(2, project.slug, 'prod');
 			expect(publishEvent).toHaveBeenCalledTimes(2);
 			expect(getProjectsState().projects).toEqual([]);
+
+			// X-3f426f9527: NIP-33 tombstone has strictly newer timestamp and NIP-09 kind-5
+			// targets ONLY prior non-tombstone e-tags (no 'a' coordinate tag, created_at < tombstone).
+			const tombstoneCall = vi.mocked(signEvent).mock.calls[0]?.[0];
+			const deletionCall = vi.mocked(signEvent).mock.calls[1]?.[0];
+			expect(tombstoneCall?.kind).toBe(30078);
+			expect(deletionCall?.kind).toBe(5);
+			expect(deletionCall?.tags).toContainEqual(['e', priorEventId]);
+			expect(deletionCall?.tags.some((tag) => tag[0] === 'a')).toBe(false);
+			expect(deletionCall!.created_at!).toBeLessThan(tombstoneCall!.created_at!);
+		});
+
+		it('fails closed on createProject and deleteProject when relay ingestion is halted (X-f4c47a7257)', async () => {
+			mockIngestionHalted.halted = true;
+			mockIngestionHalted.reason = 'Relay observation halted';
+			getProjectsState().projects = [project];
+			await expect(createProject('blocked-proj', 'Blocked')).rejects.toThrow(
+				'Relay observation halted',
+			);
+			await expect(deleteProject(project.id)).rejects.toThrow('Relay observation halted');
+			expect(publishEvent).not.toHaveBeenCalled();
 		});
 
 		it('keeps metadata and local state when a required tombstone lacks quorum', async () => {

@@ -3,7 +3,13 @@
  */
 
 import { describe, it, expect } from 'bun:test';
-import { validateSlug, normalizeSlug } from '../src/validation';
+import {
+	isLocalhostHostname,
+	isPrivateOrLinkLocalIpLiteral,
+	normalizeSlug,
+	validateSecretKey,
+	validateSlug,
+} from '../src/index';
 
 describe('validateSlug', () => {
 	it('accepts valid slugs', () => {
@@ -79,5 +85,60 @@ describe('normalizeSlug', () => {
 
 	it('handles empty string', () => {
 		expect(normalizeSlug('')).toBe('');
+	});
+});
+
+describe('validateSecretKey', () => {
+	it('blocks PATH, HOME, SHELL, LD_PRELOAD, and BASH_FUNC_ keys', () => {
+		for (const reserved of [
+			'PATH',
+			'path',
+			'HOME',
+			'SHELL',
+			'LD_PRELOAD',
+			'NODE_OPTIONS',
+			'BASH_FUNC_foo',
+		]) {
+			expect(validateSecretKey(reserved).valid).toBe(false);
+		}
+		expect(validateSecretKey('DATABASE_URL').valid).toBe(true);
+		expect(validateSecretKey('BAD=KEY').valid).toBe(false);
+		expect(validateSecretKey('__proto__').valid).toBe(false);
+	});
+});
+
+describe('isPrivateOrLinkLocalIpLiteral', () => {
+	it('blocks IPv4-mapped IPv6, 0.0.0.0/8, CGNAT, loopback, link-local, and ULA', () => {
+		for (const blocked of [
+			'0.0.0.0',
+			'0.1.2.3',
+			'10.0.0.1',
+			'100.64.0.1',
+			'100.127.255.254',
+			'127.0.0.1',
+			'169.254.169.254',
+			'172.16.0.1',
+			'192.168.1.1',
+			'[::1]',
+			'[::]',
+			'[::ffff:127.0.0.1]',
+			'[::ffff:7f00:1]',
+			'[::ffff:a9fe:a9fe]',
+			'[::ffff:0:0]',
+			'[::ffff:6440:1]',
+			'[fc00::1]',
+			'[fe80::1]',
+			'localhost',
+			'sub.localhost',
+			'printer.local',
+			'metadata.internal',
+		]) {
+			expect(isPrivateOrLinkLocalIpLiteral(blocked)).toBe(true);
+		}
+		expect(isPrivateOrLinkLocalIpLiteral('relay.damus.io')).toBe(false);
+		expect(isPrivateOrLinkLocalIpLiteral('8.8.8.8')).toBe(false);
+		expect(isPrivateOrLinkLocalIpLiteral('[::ffff:808:808]')).toBe(false);
+		expect(isLocalhostHostname('[::ffff:7f00:1]')).toBe(true);
+		expect(isLocalhostHostname('relay.damus.io')).toBe(false);
 	});
 });

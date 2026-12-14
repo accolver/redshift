@@ -9,7 +9,8 @@
 
 import { type BackoffOptions, backOff } from 'exponential-backoff';
 import type { Event, EventTemplate, VerifiedEvent } from 'nostr-tools/core';
-import { SimplePool } from 'nostr-tools/pool';
+import type { Filter } from 'nostr-tools/filter';
+import { SimplePool, type SubCloser, type SubscribeManyParams } from 'nostr-tools/pool';
 
 export type QuorumOutcomeState = 'accepted' | 'rejected' | 'unavailable';
 
@@ -75,12 +76,13 @@ export function classifyQuorumFailure(error: unknown): Exclude<QuorumOutcomeStat
 }
 
 export function sanitizeRelayReason(reason: string): string {
-	return reason
+	const sanitized = reason
 		.replace(
 			/[\u0000-\u001f\u007f-\u009f]/g,
 			(character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
 		)
 		.slice(0, PUBLICATION_RECOVERY_LIMITS.maxReasonLength);
+	return sanitized.trim().length > 0 ? sanitized : 'Relay rejected event';
 }
 
 export function getUnavailableTargets<T>(report: QuorumReport<T>): T[] {
@@ -193,7 +195,9 @@ export const DEFAULT_BACKOFF_OPTIONS: BackoffOptions = {
 	jitter: 'full', // Randomize to prevent thundering herd
 	retry: (error: Error, attemptNumber: number) => {
 		// Log retry attempts for debugging
-		console.debug(`Relay operation failed (attempt ${attemptNumber}): ${error.message}`);
+		console.debug(
+			`Relay operation failed (attempt ${attemptNumber}): ${sanitizeRelayReason(error.message)}`,
+		);
 		// Continue retrying unless it's a permanent error
 		return !isPermanentError(error);
 	},
@@ -209,7 +213,9 @@ export const PUBLISH_BACKOFF_OPTIONS: BackoffOptions = {
 	maxDelay: 5000, // Max 5 seconds
 	jitter: 'full',
 	retry: (error: Error, attemptNumber: number) => {
-		console.debug(`Publish failed (attempt ${attemptNumber}): ${error.message}`);
+		console.debug(
+			`Publish failed (attempt ${attemptNumber}): ${sanitizeRelayReason(error.message)}`,
+		);
 		return !isPermanentError(error);
 	},
 };
@@ -224,7 +230,7 @@ export const QUERY_BACKOFF_OPTIONS: BackoffOptions = {
 	maxDelay: 60000, // Max 1 minute
 	jitter: 'full',
 	retry: (error: Error, attemptNumber: number) => {
-		console.debug(`Query failed (attempt ${attemptNumber}): ${error.message}`);
+		console.debug(`Query failed (attempt ${attemptNumber}): ${sanitizeRelayReason(error.message)}`);
 		return !isPermanentError(error);
 	},
 };
@@ -448,6 +454,8 @@ export interface ResilientSimplePoolOptions {
  * Subscriptions use nostr-tools reconnect support, while each relay publish is independently
  * rate-limited and retried. One unavailable relay therefore does not suppress healthy relay paths.
  */
+const MAX_VERIFIED_SEEN_IDS = 4096;
+
 export class ResilientSimplePool extends SimplePool {
 	private readonly limiters = new Map<string, RateLimiter>();
 	private readonly policy: ResilientSimplePoolOptions;
@@ -457,6 +465,91 @@ export class ResilientSimplePool extends SimplePool {
 	constructor(options: ResilientSimplePoolOptions = {}) {
 		super({ enableReconnect: true });
 		this.policy = options;
+	}
+
+	/**
+	 * Isolate per-relay subscriptions so each relay gets its own `_knownIds` Set
+	 * inside nostr-tools. Cross-relay deduplication runs only after AbstractRelay
+	 * verifies the event signature, preventing one malicious relay from poisoning
+	 * `_knownIds` with forged frames to censor authentic events from healthy relays.
+	 */
+	override subscribeMap(
+		requests: { url: string; filter: Filter }[],
+		params: SubscribeManyParams,
+	): SubCloser {
+		const grouped = new Map<string, { url: string; filter: Filter }[]>();
+		for (const req of requests) {
+			const bucket = grouped.get(req.url);
+			if (bucket) {
+				bucket.push(req);
+			} else {
+				grouped.set(req.url, [req]);
+			}
+		}
+
+		if (grouped.size <= 1) {
+			return super.subscribeMap(requests, params);
+		}
+
+		const verifiedSeenIds = new Set<string>();
+		const totalRelays = grouped.size;
+		const eoseSeen = new Set<number>();
+		const closeReasons: string[] = new Array<string>(totalRelays);
+		let closedCount = 0;
+		let eoseFired = false;
+		let closeFired = false;
+
+		const closers: SubCloser[] = [];
+		let relayIndex = 0;
+
+		for (const relayRequests of grouped.values()) {
+			const index = relayIndex++;
+			const closer = super.subscribeMap(relayRequests, {
+				...params,
+				onevent: (event) => {
+					if (verifiedSeenIds.has(event.id)) return;
+					if (verifiedSeenIds.size >= MAX_VERIFIED_SEEN_IDS) {
+						const oldest = verifiedSeenIds.values().next().value;
+						if (oldest !== undefined) verifiedSeenIds.delete(oldest);
+					}
+					verifiedSeenIds.add(event.id);
+					params.onevent?.(event);
+				},
+				oneose: () => {
+					if (eoseFired || eoseSeen.has(index)) return;
+					eoseSeen.add(index);
+					if (eoseSeen.size === totalRelays) {
+						eoseFired = true;
+						params.oneose?.();
+					}
+				},
+				onclose: (reasons) => {
+					if (closeFired || closeReasons[index] !== undefined) return;
+					closeReasons[index] = reasons[0] ?? 'closed';
+					closedCount++;
+					if (!eoseFired && !eoseSeen.has(index)) {
+						eoseSeen.add(index);
+						if (eoseSeen.size === totalRelays) {
+							eoseFired = true;
+							params.oneose?.();
+						}
+					}
+					if (closedCount === totalRelays) {
+						closeFired = true;
+						params.onclose?.(closeReasons);
+					}
+				},
+			});
+			closers.push(closer);
+		}
+
+		return {
+			close(reason?: string) {
+				for (const closer of closers) {
+					closer.close(reason);
+				}
+			},
+		};
 	}
 
 	override publish(relays: string[], event: Event, params?: PublishParams): Promise<string>[] {

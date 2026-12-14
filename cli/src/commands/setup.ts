@@ -1,5 +1,6 @@
 /** Setup Command - configure a validated project/environment context. */
 
+import { isPrivateOrLinkLocalIpLiteral } from '@redshift/crypto';
 import { createInterface } from 'node:readline';
 import {
 	getAuthRelays,
@@ -67,7 +68,11 @@ export async function setupCommand(options: SetupOptions): Promise<void> {
 	let manager: SetupSecretManager | null = null;
 
 	try {
-		manager = options.secretManager ?? new SecretManager(auth.privateKey ?? auth.signer!);
+		try {
+			manager = options.secretManager ?? new SecretManager(auth.privateKey ?? auth.signer!);
+		} finally {
+			auth.privateKey?.fill(0);
+		}
 		if (!projectId || !environment) {
 			manager.connect(relays, { authRelays: await getAuthRelays() });
 			console.log('Redshift Setup');
@@ -106,7 +111,19 @@ export async function setupCommand(options: SetupOptions): Promise<void> {
 		}
 		validateSetupValues(projectId, environment);
 
-		const config: RedshiftConfig = { project: projectId, environment, relays };
+		const publicRelays = relays.filter((relay) => {
+			try {
+				const parsed = new URL(relay);
+				return parsed.protocol === 'wss:' && !isPrivateOrLinkLocalIpLiteral(parsed.hostname);
+			} catch {
+				return false;
+			}
+		});
+		const config: RedshiftConfig = {
+			project: projectId,
+			environment,
+			...(publicRelays.length === relays.length ? { relays } : {}),
+		};
 		await saveProjectConfig(cwd, config);
 		console.log('\n✓ Configuration saved to redshift.yaml');
 		console.log(`  Project: ${projectId}`);

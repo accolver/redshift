@@ -131,6 +131,20 @@ describe('executeWithQuorum', () => {
 		expect(report.failed[0]?.reason).toBe('error: bad\\u000a\\u001b[31m');
 	});
 
+	it('never returns an empty string from sanitizeRelayReason (F-b119e9ec25)', async () => {
+		expect(sanitizeRelayReason('')).toBe('Relay rejected event');
+		expect(sanitizeRelayReason('   ')).toBe('Relay rejected event');
+		const report = await executeWithQuorum(
+			['one', 'two'],
+			'event-id',
+			async (target) => {
+				if (target === 'two') throw new Error('');
+			},
+			1,
+		);
+		expect(report.failed[0]?.reason).toBe('Relay rejected event');
+	});
+
 	it('rejects report merges for different operations or unknown targets', async () => {
 		const previous = await executeWithQuorum(['one'], 'event-id', async () => {});
 		const otherEvent = await executeWithQuorum(['one'], 'other-id', async () => {});

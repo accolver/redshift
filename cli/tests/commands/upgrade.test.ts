@@ -192,12 +192,16 @@ describe('Upgrade Command', () => {
 	});
 
 	describe('atomic replacement', () => {
-		test('restores the previous binary when candidate rename fails', () => {
+		test('restores the previous binary from a randomized backup path when candidate rename fails', () => {
 			const calls: string[] = [];
 			let renameAttempt = 0;
+			let copiedBackupPath = '';
 			expect(() =>
 				replaceBinaryAtomically('/install/.candidate', '/install/redshift', {
-					copyFile: (source, destination) => calls.push(`copy:${source}:${destination}`),
+					copyFile: (source, destination) => {
+						copiedBackupPath = destination;
+						calls.push(`copy:${source}:${destination}`);
+					},
 					rename: (source, destination) => {
 						renameAttempt += 1;
 						calls.push(`rename:${source}:${destination}`);
@@ -206,7 +210,9 @@ describe('Upgrade Command', () => {
 					unlink: (path) => calls.push(`unlink:${path}`),
 				}),
 			).toThrow('interrupted');
-			expect(calls).toContain('rename:/install/redshift.backup:/install/redshift');
+			expect(copiedBackupPath).toMatch(/^\/install\/\.redshift\.backup-[0-9a-f]{16}$/);
+			expect(copiedBackupPath).not.toBe('/install/redshift.backup');
+			expect(calls).toContain(`rename:${copiedBackupPath}:/install/redshift`);
 			expect(calls).toContain('unlink:/install/.candidate');
 		});
 	});

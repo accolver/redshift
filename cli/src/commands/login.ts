@@ -19,6 +19,7 @@ import {
 	createNostrConnectUri,
 	formatBunkerPointer,
 	isValidBunkerUrl,
+	logoutBunkerSession,
 	reconnectFromBunkerAuth,
 	sanitizeBunkerAuthUrl,
 } from '../lib/bunker';
@@ -35,8 +36,11 @@ import { decodeNsec, validateNsec } from '../lib/crypto';
 import { AuthError, ValidationError } from '../lib/errors';
 import { promptHidden } from '../lib/hidden-input';
 import {
+	deleteBunkerKeyFromKeychain,
 	deleteNsecFromKeychain,
+	getBunkerKeyFromKeychain,
 	getKeychainServiceName,
+	getNsecFromKeychain,
 	storeBunkerKeyInKeychain,
 	storeNsecInKeychain,
 } from '../lib/keychain';
@@ -94,10 +98,14 @@ export async function loginCommand(options: LoginOptions): Promise<void> {
 async function showCurrentAuth(auth: AuthResult): Promise<void> {
 	if (auth.method === 'nsec' && auth.nsec) {
 		const privateKeyBytes = decodeNsec(auth.nsec);
-		const pubkey = getPublicKey(privateKeyBytes);
-		const npub = npubEncode(pubkey);
-		console.log(`Currently logged in as ${npub}`);
-		console.log(`(using nsec from ${auth.source})`);
+		try {
+			const pubkey = getPublicKey(privateKeyBytes);
+			const npub = npubEncode(pubkey);
+			console.log(`Currently logged in as ${npub}`);
+			console.log(`(using nsec from ${auth.source})`);
+		} finally {
+			privateKeyBytes.fill(0);
+		}
 	} else if (auth.method === 'bunker' && auth.bunker) {
 		console.log('Currently connected to bunker');
 		console.log(`  Bunker: ${auth.bunker.bunkerPubkey.substring(0, 16)}...`);
@@ -107,10 +115,12 @@ async function showCurrentAuth(auth: AuthResult): Promise<void> {
 }
 
 type StoreNsecCredential = (nsec: string) => Promise<boolean>;
+type DeleteCredential = () => Promise<boolean>;
 
 export async function persistNsecCredential(
 	nsec: string,
 	storeCredential: StoreNsecCredential = storeNsecInKeychain,
+	deleteReplacedBunkerKey: DeleteCredential = deleteBunkerKeyFromKeychain,
 ): Promise<string> {
 	if (!validateNsec(nsec)) {
 		throw new ValidationError('Invalid nsec format. Expected a checksummed nsec1 private key.');
@@ -126,8 +136,18 @@ export async function persistNsecCredential(
 			);
 		}
 		const current = await loadConfig();
+		const hadBunker =
+			current.authMethod === 'bunker' ||
+			Boolean(current.bunker) ||
+			(await getBunkerKeyFromKeychain()) !== null;
 		const { authMethod: _authMethod, nsec: _nsec, bunker: _bunker, ...nonAuthConfig } = current;
 		await saveConfig({ ...nonAuthConfig, authMethod: 'nsec' });
+		if (hadBunker && !(await deleteReplacedBunkerKey())) {
+			throw new AuthError(
+				'Failed to remove replaced bunker client key from the system keychain.',
+				'nsec',
+			);
+		}
 		return npub;
 	} finally {
 		privateKeyBytes.fill(0);
@@ -186,6 +206,7 @@ export async function persistBunkerCredential(
 	bunkerPointer: Pick<BunkerAuth, 'bunkerPubkey' | 'relays' | 'userPubkey'>,
 	clientKeyHex: string,
 	storeCredential: StoreBunkerCredential = storeBunkerKeyInKeychain,
+	deleteReplacedNsec: DeleteCredential = deleteNsecFromKeychain,
 ) {
 	if (!/^[0-9a-f]{64}$/i.test(clientKeyHex)) {
 		throw new ValidationError('Invalid NIP-46 client secret key.');
@@ -196,11 +217,19 @@ export async function persistBunkerCredential(
 			'bunker',
 		);
 	}
+	const current = await loadConfig();
+	const hadNsec =
+		current.authMethod === 'nsec' ||
+		Boolean(current.nsec) ||
+		(await getNsecFromKeychain()) !== null;
 	await saveBunkerAuth({
 		bunkerPubkey: bunkerPointer.bunkerPubkey,
 		relays: bunkerPointer.relays,
 		...(bunkerPointer.userPubkey ? { userPubkey: bunkerPointer.userPubkey } : {}),
 	});
+	if (hadNsec && !(await deleteReplacedNsec())) {
+		throw new AuthError('Failed to remove replaced nsec from the system keychain.', 'bunker');
+	}
 }
 
 /** Login with a bunker pointer while retaining the client key only in keychain. */
@@ -221,7 +250,6 @@ async function loginWithBunker(bunkerUrl: string): Promise<void> {
 			},
 			clientKeyHex,
 		);
-		await deleteNsecFromKeychain();
 		console.log('\n✓ Connected to bunker successfully!');
 		console.log(`  User: ${npub}`);
 		console.log(`  Bunker: ${formatBunkerPointer(connection.bunkerPointer)}`);
@@ -248,6 +276,7 @@ async function loginWithNostrConnect(): Promise<void> {
 	const { uri, clientSecretKey, waitForConnection } = await createNostrConnectUri(
 		relays,
 		'Redshift CLI',
+		{ onAuth: printBunkerAuthPrompt },
 	);
 
 	console.log('Scan this QR code or paste the URI in your bunker app:\n');
@@ -268,7 +297,6 @@ async function loginWithNostrConnect(): Promise<void> {
 			},
 			clientKeyHex,
 		);
-		await deleteNsecFromKeychain();
 		console.log('\n✓ Connected successfully!');
 		console.log(`  User: ${npub}`);
 		console.log(`  Bunker: ${formatBunkerPointer(connection.bunkerPointer)}`);
@@ -341,9 +369,21 @@ async function interactiveLogin(): Promise<void> {
 }
 
 /**
- * Logout - clear stored credentials
+ * Logout - attempt best-effort remote bunker session revocation and clear stored credentials
  */
-export async function logoutCommand(): Promise<void> {
+export async function logoutCommand(
+	options: { revokeBunker?: (auth: BunkerAuth) => Promise<boolean> } = {},
+): Promise<void> {
+	const existing = await getAuth().catch(() => null);
+	if (existing?.method === 'bunker' && existing.bunker) {
+		const revoke = options.revokeBunker ?? logoutBunkerSession;
+		const revoked = await revoke(existing.bunker).catch(() => false);
+		if (!revoked) {
+			console.warn(
+				'Warning: Could not reach bunker to revoke remote session; local credentials will still be cleared.',
+			);
+		}
+	}
 	// clearAuth handles both keychain and config file
 	await clearAuth();
 	console.log('✓ Logged out successfully.');
@@ -424,7 +464,7 @@ export async function requireAuth(): Promise<RequiredAuth> {
 				signer,
 			};
 		} catch (error) {
-			console.error('Failed to connect to bunker:', error);
+			console.error(`Failed to connect to bunker: ${sanitizeBunkerError(error)}`);
 			process.exit(1);
 		}
 	}

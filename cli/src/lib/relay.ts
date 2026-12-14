@@ -27,6 +27,7 @@ import {
 	isPermanentError,
 	mergeQuorumReports,
 	parseNip20Reason,
+	sanitizeRelayReason,
 	withPublishBackoff,
 	withQueryBackoff,
 } from './rate-limiter';
@@ -264,6 +265,13 @@ export function createRelayPool(relayUrls: string[], options: RelayPoolOptions =
 				}
 			: undefined,
 	);
+	// Suppress raw relay NOTICE stdout output to prevent ANSI escape injection / JSON corruption.
+	const originalEnsureRelay = pool.ensureRelay.bind(pool);
+	pool.ensureRelay = (async (url: string, params?: Parameters<SimplePool['ensureRelay']>[1]) => {
+		const relay = await originalEnsureRelay(url, params);
+		relay.onnotice = () => {};
+		return relay;
+	}) as typeof pool.ensureRelay;
 	const {
 		rateLimiter = defaultRateLimiter,
 		enableRateLimiting = true,
@@ -284,9 +292,12 @@ export function createRelayPool(relayUrls: string[], options: RelayPoolOptions =
 				const budget = new RelayObservationBudget();
 				let subscription: { close(): void } | undefined;
 				let settled = false;
+				let closedBeforeEose = false;
+				let pendingEose = false;
 				const finish = (error?: Error) => {
 					if (settled) return;
 					settled = true;
+					pendingEose = false;
 					clearTimeout(deadline);
 					subscription?.close();
 					if (error) reject(error);
@@ -307,8 +318,32 @@ export function createRelayPool(relayUrls: string[], options: RelayPoolOptions =
 								finish(error instanceof Error ? error : new Error('Invalid relay event'));
 							}
 						},
-						oneose: () => finish(),
-						onclose: () => finish(new RelayError('Relay query closed before completion', 'query')),
+						oneose: () => {
+							if (settled || closedBeforeEose) return;
+							// Defer EOSE settlement by a microtask because nostr-tools handleClose()
+							// invokes oneose() synchronously immediately before onclose() on connection
+							// failure or CLOSED rejection.
+							pendingEose = true;
+							queueMicrotask(() => {
+								if (!settled && !closedBeforeEose && pendingEose) {
+									finish();
+								}
+							});
+						},
+						onclose: (reasons) => {
+							if (settled) return;
+							closedBeforeEose = true;
+							pendingEose = false;
+							const reason = reasons?.[0] ? sanitizeRelayReason(reasons[0]) : undefined;
+							finish(
+								new RelayError(
+									reason
+										? `Relay query closed before completion: ${reason}`
+										: 'Relay query closed before completion',
+									'query',
+								),
+							);
+						},
 					});
 					// Test transports can deliver synchronously during subscription creation.
 					if (settled) subscription.close();
@@ -319,14 +354,42 @@ export function createRelayPool(relayUrls: string[], options: RelayPoolOptions =
 		}
 
 		// Multi-relay queries isolate each relay's observation budget so one flooded
-		// public relay is quarantined locally without locking out healthy relays.
+		// public relay is quarantined locally and its exclusive events are discarded
+		// without locking out healthy relays.
 		return new Promise<NostrEvent[]>((resolve, reject) => {
-			const events: NostrEvent[] = [];
+			const eventById = new Map<string, NostrEvent>();
+			const eventSources = new Map<string, Set<string>>();
 			const perRelayBudget = new PerRelayObservationBudget(relays);
 			const subscriptions = new Map<string, { close(): void }>();
 			const completedRelays = new Set<string>();
 			const eoseRelays = new Set<string>();
+			const pendingEoseRelays = new Set<string>();
+			const closedRelays = new Set<string>();
 			let settled = false;
+
+			const discardRelayEvents = (relay: string) => {
+				for (const [id, sources] of eventSources) {
+					if (sources.delete(relay) && sources.size === 0) {
+						eventSources.delete(id);
+						eventById.delete(id);
+					}
+				}
+			};
+
+			const collectHealthyEvents = () => {
+				const healthy: NostrEvent[] = [];
+				for (const [id, event] of eventById) {
+					const sources = eventSources.get(id);
+					if (!sources) continue;
+					for (const source of sources) {
+						if (eoseRelays.has(source) && !perRelayBudget.isQuarantined(source)) {
+							healthy.push(event);
+							break;
+						}
+					}
+				}
+				return healthy;
+			};
 
 			const closeAll = () => {
 				for (const sub of subscriptions.values()) {
@@ -342,10 +405,11 @@ export function createRelayPool(relayUrls: string[], options: RelayPoolOptions =
 			const finish = (error?: Error) => {
 				if (settled) return;
 				settled = true;
+				pendingEoseRelays.clear();
 				clearTimeout(deadline);
 				closeAll();
 				if (error) reject(error);
-				else resolve(events);
+				else resolve(collectHealthyEvents());
 			};
 
 			const maybeResolve = () => {
@@ -361,9 +425,12 @@ export function createRelayPool(relayUrls: string[], options: RelayPoolOptions =
 
 			const markRelayDone = (relay: string, sawEose: boolean) => {
 				if (completedRelays.has(relay)) return;
+				pendingEoseRelays.delete(relay);
 				completedRelays.add(relay);
-				if (sawEose && !perRelayBudget.isQuarantined(relay)) {
+				if (sawEose && !perRelayBudget.isQuarantined(relay) && !closedRelays.has(relay)) {
 					eoseRelays.add(relay);
+				} else {
+					discardRelayEvents(relay);
 				}
 				const sub = subscriptions.get(relay);
 				if (sub) {
@@ -391,21 +458,58 @@ export function createRelayPool(relayUrls: string[], options: RelayPoolOptions =
 							if (settled || completedRelays.has(relay)) return;
 							try {
 								const result = perRelayBudget.acceptFromRelay(relay, event);
+								if (result.evictedIds.length > 0) {
+									for (const evictedId of result.evictedIds) {
+										eventById.delete(evictedId);
+										eventSources.delete(evictedId);
+									}
+								}
 								if (result.quarantined || perRelayBudget.isQuarantined(relay)) {
+									discardRelayEvents(relay);
 									markRelayDone(relay, false);
 									return;
 								}
-								if (result.accepted) events.push(event);
+								if (result.accepted) {
+									eventById.set(event.id, event);
+									let sources = eventSources.get(event.id);
+									if (!sources) {
+										sources = new Set<string>();
+										eventSources.set(event.id, sources);
+									}
+									sources.add(relay);
+								} else if (eventById.has(event.id)) {
+									eventSources.get(event.id)?.add(relay);
+								}
 							} catch (error) {
 								if (perRelayBudget.allQuarantined()) {
 									finish(error instanceof Error ? error : new Error('Invalid relay event'));
 								} else {
+									discardRelayEvents(relay);
 									markRelayDone(relay, false);
 								}
 							}
 						},
-						oneose: () => markRelayDone(relay, true),
-						onclose: () => markRelayDone(relay, false),
+						oneose: () => {
+							if (settled || completedRelays.has(relay) || closedRelays.has(relay)) return;
+							pendingEoseRelays.add(relay);
+							queueMicrotask(() => {
+								if (
+									!settled &&
+									!completedRelays.has(relay) &&
+									!closedRelays.has(relay) &&
+									pendingEoseRelays.has(relay)
+								) {
+									pendingEoseRelays.delete(relay);
+									markRelayDone(relay, true);
+								}
+							});
+						},
+						onclose: () => {
+							if (settled || completedRelays.has(relay)) return;
+							closedRelays.add(relay);
+							pendingEoseRelays.delete(relay);
+							markRelayDone(relay, false);
+						},
 					});
 					if (settled || completedRelays.has(relay)) {
 						sub.close();
@@ -413,6 +517,7 @@ export function createRelayPool(relayUrls: string[], options: RelayPoolOptions =
 						subscriptions.set(relay, sub);
 					}
 				} catch {
+					closedRelays.add(relay);
 					markRelayDone(relay, false);
 				}
 			}

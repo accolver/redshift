@@ -230,6 +230,7 @@ async function handleSecretsCommand(parsed: ParsedArgs): Promise<void> {
 	if (typeof parsed.flags.project === 'string') secretsOpts.project = parsed.flags.project;
 	if (typeof parsed.flags.config === 'string') secretsOpts.environment = parsed.flags.config;
 	if (parsed.flags.json === true) secretsOpts.format = 'json';
+	if (parsed.flags.stdin === true) secretsOpts.stdin = true;
 
 	// Handle positionals based on subcommand
 	switch (secretsSubcommand) {
@@ -526,8 +527,14 @@ async function handleMeCommand(flags: Record<string, string | boolean | undefine
 
 	if (auth.method === 'nsec' && auth.nsec) {
 		const privateKeyBytes = decodeNsec(auth.nsec);
-		const pubkey = getPublicKey(privateKeyBytes);
-		const npub = npubEncode(pubkey);
+		let pubkey: string;
+		let npub: string;
+		try {
+			pubkey = getPublicKey(privateKeyBytes);
+			npub = npubEncode(pubkey);
+		} finally {
+			privateKeyBytes.fill(0);
+		}
 		if (flags.json === true) {
 			console.log(
 				JSON.stringify({ authenticated: true, method: 'nsec', npub, pubkey, source: auth.source }),

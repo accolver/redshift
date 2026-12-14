@@ -1,20 +1,39 @@
 import {
 	MAX_CONTENT_LENGTH,
 	MAX_EVENT_TAGS,
+	MAX_FILTERS_PER_REQ,
+	MAX_FILTER_AUTHORS,
+	MAX_FILTER_IDS,
+	MAX_FILTER_LIMIT,
 	MAX_MESSAGE_LENGTH,
+	MAX_SUBSCRIPTION_BYTES,
 	MAX_TAG_VALUE_LENGTH,
 } from './config';
-import type { NostrEvent } from './types';
+import type { NostrEvent, NostrFilter } from './types';
 
 export const REDSHIFT_GIFT_WRAP_KIND = 1059;
 export const REDSHIFT_SECRET_KIND = 30078;
 export const REDSHIFT_TYPE_TAG = 'redshift-secrets';
-const PUBKEY = /^[0-9a-f]{64}$/;
+const HEX_64 = /^[0-9a-f]{64}$/;
 const TEXT_ENCODER = new TextEncoder();
 const MAX_TAG_ELEMENTS = 16;
+const ALLOWED_READ_FILTER_KEYS = new Set([
+	'kinds',
+	'#p',
+	'#t',
+	'since',
+	'until',
+	'limit',
+	'ids',
+	'authors',
+]);
 
 export type PolicyDecision =
 	| { allowed: true; principal: string }
+	| { allowed: false; reason: string };
+
+export type SanitizedReadFiltersDecision =
+	| { allowed: true; principal: string; filters: NostrFilter[]; serializedBytes: number }
 	| { allowed: false; reason: string };
 
 export function validateMessageByteLength(byteLength: number): boolean {
@@ -52,7 +71,7 @@ export function getRedshiftRecipient(event: NostrEvent): string | null {
 	const recipientTags = event.tags.filter((tag) => tag[0] === 'p');
 	const typeTags = event.tags.filter((tag) => tag[0] === 't' && tag[1] === REDSHIFT_TYPE_TAG);
 	const recipient = recipientTags[0]?.[1];
-	if (recipientTags.length !== 1 || !recipient || !PUBKEY.test(recipient)) return null;
+	if (recipientTags.length !== 1 || !recipient || !HEX_64.test(recipient)) return null;
 	if (typeTags.length !== 1) return null;
 	return recipient;
 }
@@ -79,19 +98,38 @@ export function authorizeEventWrite(
 		: { allowed: false, reason: 'event author does not match authenticated principal' };
 }
 
-export function authorizeReadFilters(
+export function sanitizeReadFilters(
 	filters: unknown,
 	authenticatedPrincipal: string | undefined,
-): PolicyDecision {
+): SanitizedReadFiltersDecision {
 	if (!authenticatedPrincipal) return { allowed: false, reason: 'authentication required' };
 	if (!Array.isArray(filters) || filters.length === 0) {
 		return { allowed: false, reason: 'at least one filter is required' };
 	}
+	if (filters.length > MAX_FILTERS_PER_REQ) {
+		return {
+			allowed: false,
+			reason: `too many filters (max ${MAX_FILTERS_PER_REQ})`,
+		};
+	}
+
+	const sanitizedFilters: NostrFilter[] = [];
 	for (const value of filters) {
 		if (value === null || typeof value !== 'object' || Array.isArray(value)) {
 			return invalidReadFilterDecision();
 		}
 		const filter = value as Record<string, unknown>;
+
+		// Reject any unknown keys or extraneous #* tag filters
+		for (const key of Object.keys(filter)) {
+			if (!ALLOWED_READ_FILTER_KEYS.has(key)) {
+				return {
+					allowed: false,
+					reason: `unsupported filter key: ${key}`,
+				};
+			}
+		}
+
 		if (
 			!hasExactFilterValues(filter.kinds, [REDSHIFT_GIFT_WRAP_KIND]) ||
 			!hasExactFilterValues(filter['#p'], [authenticatedPrincipal]) ||
@@ -99,8 +137,111 @@ export function authorizeReadFilters(
 		) {
 			return invalidReadFilterDecision();
 		}
+
+		const sanitized: NostrFilter = {
+			kinds: [REDSHIFT_GIFT_WRAP_KIND],
+			'#p': [authenticatedPrincipal],
+			'#t': [REDSHIFT_TYPE_TAG],
+		};
+
+		if (filter.ids !== undefined) {
+			if (!Array.isArray(filter.ids) || filter.ids.length > MAX_FILTER_IDS) {
+				return {
+					allowed: false,
+					reason: `invalid or oversized ids filter (max ${MAX_FILTER_IDS})`,
+				};
+			}
+			const ids: string[] = [];
+			for (const id of filter.ids) {
+				if (typeof id !== 'string' || !HEX_64.test(id)) {
+					return { allowed: false, reason: 'invalid event ID format in filter' };
+				}
+				ids.push(id);
+			}
+			sanitized.ids = ids;
+		}
+
+		if (filter.authors !== undefined) {
+			if (!Array.isArray(filter.authors) || filter.authors.length > MAX_FILTER_AUTHORS) {
+				return {
+					allowed: false,
+					reason: `invalid or oversized authors filter (max ${MAX_FILTER_AUTHORS})`,
+				};
+			}
+			const authors: string[] = [];
+			for (const author of filter.authors) {
+				if (typeof author !== 'string' || !HEX_64.test(author)) {
+					return { allowed: false, reason: 'invalid author pubkey format in filter' };
+				}
+				authors.push(author);
+			}
+			sanitized.authors = authors;
+		}
+
+		if (filter.since !== undefined) {
+			if (
+				typeof filter.since !== 'number' ||
+				!Number.isSafeInteger(filter.since) ||
+				filter.since < 0
+			) {
+				return { allowed: false, reason: 'invalid filter since value' };
+			}
+			sanitized.since = filter.since;
+		}
+
+		if (filter.until !== undefined) {
+			if (
+				typeof filter.until !== 'number' ||
+				!Number.isSafeInteger(filter.until) ||
+				filter.until < 0
+			) {
+				return { allowed: false, reason: 'invalid filter until value' };
+			}
+			sanitized.until = filter.until;
+		}
+
+		if (filter.limit !== undefined) {
+			if (
+				typeof filter.limit !== 'number' ||
+				!Number.isSafeInteger(filter.limit) ||
+				filter.limit < 1
+			) {
+				return {
+					allowed: false,
+					reason: 'filter limit must be a positive safe integer',
+				};
+			}
+			sanitized.limit = Math.min(filter.limit, MAX_FILTER_LIMIT);
+		} else {
+			sanitized.limit = MAX_FILTER_LIMIT;
+		}
+
+		sanitizedFilters.push(sanitized);
 	}
-	return { allowed: true, principal: authenticatedPrincipal };
+
+	const serializedBytes = TEXT_ENCODER.encode(JSON.stringify(sanitizedFilters)).byteLength;
+	if (serializedBytes > MAX_SUBSCRIPTION_BYTES) {
+		return {
+			allowed: false,
+			reason: `subscription filter payload exceeds ${MAX_SUBSCRIPTION_BYTES} bytes`,
+		};
+	}
+
+	return {
+		allowed: true,
+		principal: authenticatedPrincipal,
+		filters: sanitizedFilters,
+		serializedBytes,
+	};
+}
+
+export function authorizeReadFilters(
+	filters: unknown,
+	authenticatedPrincipal: string | undefined,
+): PolicyDecision {
+	const result = sanitizeReadFilters(filters, authenticatedPrincipal);
+	if (!result.allowed) return result;
+	return { allowed: true, principal: result.principal };
 }
 
 function hasExactFilterValues(value: unknown, expected: Array<string | number>): boolean {
@@ -111,7 +252,7 @@ function hasExactFilterValues(value: unknown, expected: Array<string | number>):
 	);
 }
 
-function invalidReadFilterDecision(): PolicyDecision {
+function invalidReadFilterDecision(): { allowed: false; reason: string } {
 	return {
 		allowed: false,
 		reason: 'filters must target kind 1059, the authenticated #p, and #t redshift-secrets',

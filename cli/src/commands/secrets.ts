@@ -4,12 +4,22 @@
  * L5: Journey-Validator - Secret management workflow
  */
 
-import { chmodSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, open, rename, unlink } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
 import { formatEnvLine, parseEnvFileDetailed } from '@redshift/crypto';
 import { getAuthRelays, getRelays, loadProjectConfig } from '../lib/config';
+import { createDTag } from '../lib/crypto';
 import { ValidationError } from '../lib/errors';
+import { promptHidden } from '../lib/hidden-input';
 import { PublishQuorumError } from '../lib/relay';
-import { SecretManager, mergeSecrets, validateInjectableSecretName } from '../lib/secret-manager';
+import {
+	SecretManager,
+	getNextSecretTimestamp,
+	mergeSecrets,
+	validateInjectableSecretName,
+} from '../lib/secret-manager';
 import {
 	formatValidationError,
 	normalizeSecretKey,
@@ -29,6 +39,8 @@ export interface SecretsOptions {
 	key?: string;
 	/** Secret value for set */
 	value?: string;
+	/** Read secret value for `set` from stdin instead of argv */
+	stdin?: boolean;
 	/** Override project */
 	project?: string;
 	/** Override environment */
@@ -37,6 +49,105 @@ export interface SecretsOptions {
 	raw?: boolean;
 	/** Output format */
 	format?: 'table' | 'json' | 'env';
+}
+
+const MAX_STDIN_SECRET_BYTES = 65536 + 16;
+
+function isEnoentError(error: unknown): boolean {
+	return Boolean(
+		error &&
+			typeof error === 'object' &&
+			'code' in error &&
+			(error as { code?: unknown }).code === 'ENOENT',
+	);
+}
+
+/**
+ * Atomically write plaintext secrets to a file with 0o600 permissions from creation
+ * and refuse to follow or overwrite symbolic links.
+ */
+export async function writeSecretFileAtomically(filePath: string, content: string): Promise<void> {
+	const existing = await lstat(filePath).catch((error: unknown) => {
+		if (isEnoentError(error)) return null;
+		throw error;
+	});
+	if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
+		throw new ValidationError('Download destination must be a regular file, not a symbolic link');
+	}
+	const tempPath = join(
+		dirname(filePath),
+		`.${basename(filePath)}.${randomBytes(8).toString('hex')}.tmp`,
+	);
+	let handle: Awaited<ReturnType<typeof open>> | null = null;
+	try {
+		handle = await open(
+			tempPath,
+			constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+			0o600,
+		);
+		await handle.chmod(0o600);
+		await handle.writeFile(content, 'utf8');
+		await handle.close();
+		handle = null;
+		await rename(tempPath, filePath);
+	} catch (error) {
+		if (handle) await handle.close().catch(() => {});
+		await unlink(tempPath).catch(() => {});
+		throw error;
+	}
+}
+
+async function readSecretValueFromStdin(): Promise<string> {
+	if (process.stdin.isTTY) {
+		throw new ValidationError('--stdin requires piped standard input');
+	}
+	const chunks: Uint8Array[] = [];
+	let totalBytes = 0;
+	for await (const chunk of process.stdin) {
+		const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk);
+		totalBytes += buf.byteLength;
+		if (totalBytes > MAX_STDIN_SECRET_BYTES) {
+			throw new ValidationError('Secret value from stdin exceeds 64KB limit');
+		}
+		chunks.push(buf);
+	}
+	const raw = Buffer.concat(chunks).toString('utf8');
+	// Strip a single trailing newline added by echo/heredocs while preserving interior newlines
+	if (raw.endsWith('\r\n')) return raw.slice(0, -2);
+	if (raw.endsWith('\n')) return raw.slice(0, -1);
+	return raw;
+}
+
+export interface SecretValueInputDeps {
+	isTTY?: boolean;
+	promptForSecret?: (prompt: string) => Promise<string>;
+	readStdin?: () => Promise<string>;
+}
+
+export async function resolveSecretValueInput(
+	options: { key: string; value?: string; stdin?: boolean },
+	deps: SecretValueInputDeps = {},
+): Promise<string> {
+	if (options.stdin && options.value !== undefined) {
+		throw new ValidationError('Cannot combine --stdin with an inline secret value.');
+	}
+	if (options.stdin) {
+		const readStdin = deps.readStdin ?? readSecretValueFromStdin;
+		return readStdin();
+	}
+	if (options.value !== undefined) {
+		return options.value;
+	}
+	const isTTY = deps.isTTY ?? Boolean(process.stdin.isTTY);
+	if (isTTY) {
+		const promptForSecret =
+			deps.promptForSecret ??
+			((prompt) => promptHidden(prompt, { trim: false, output: process.stderr }));
+		return promptForSecret(`Enter value for ${normalizeSecretKey(options.key)}: `);
+	}
+	throw new ValidationError(
+		'Value is required for `secrets set`. Pass --stdin for piped input or run interactively on a TTY.',
+	);
 }
 
 /**
@@ -75,7 +186,12 @@ export async function secretsCommand(options: SecretsOptions): Promise<void> {
 	// Connect to relays
 	const relays = projectConfig?.relays || (await getRelays());
 	const authRelays = await getAuthRelays();
-	const manager = new SecretManager(auth.privateKey ?? auth.signer!);
+	let manager: SecretManager;
+	try {
+		manager = new SecretManager(auth.privateKey ?? auth.signer!);
+	} finally {
+		auth.privateKey?.fill(0);
+	}
 	manager.connect(relays, { authRelays });
 
 	try {
@@ -104,19 +220,20 @@ export async function secretsCommand(options: SecretsOptions): Promise<void> {
 					console.error('Error: Key is required for `secrets set`');
 					process.exit(1);
 				}
-				if (options.value === undefined) {
-					console.error('Error: Value is required for `secrets set`');
-					process.exit(1);
-				}
-				// Validate key
+				// Validate key before prompting or reading value
 				const setKeyValidation = validateSecretKey(options.key);
 				if (!setKeyValidation.valid) {
 					console.error(formatValidationError('secret key', setKeyValidation));
 					process.exit(1);
 				}
 				validateInjectableSecretName(options.key);
+				const secretValue = await resolveSecretValueInput({
+					key: options.key,
+					...(options.value !== undefined ? { value: options.value } : {}),
+					...(options.stdin ? { stdin: true } : {}),
+				});
 				// Validate value
-				const setValueValidation = validateSecretValue(options.value);
+				const setValueValidation = validateSecretValue(secretValue);
 				if (!setValueValidation.valid) {
 					console.error(formatValidationError('secret value', setValueValidation));
 					process.exit(1);
@@ -126,7 +243,7 @@ export async function secretsCommand(options: SecretsOptions): Promise<void> {
 					projectId,
 					environment,
 					normalizeSecretKey(options.key),
-					options.value,
+					secretValue,
 				);
 				break;
 			}
@@ -247,21 +364,25 @@ async function getSecret(
 /**
  * Set a secret value.
  */
-async function setSecret(
+export async function setSecret(
 	manager: SecretManager,
 	projectId: string,
 	environment: string,
 	key: string,
 	value: string,
 ): Promise<void> {
-	// Fetch existing secrets
-	const existingSecrets = (await manager.fetchSecrets(projectId, environment)) || {};
+	// Fetch observed state snapshot so rumor timestamps advance monotonically
+	const states = await manager.fetchAllSecretStates();
+	const observed = states.get(createDTag(projectId, environment));
+	const existingSecrets = observed?.secrets ?? {};
 
 	// Store value as string (environment variables are always strings)
 	const updatedSecrets = mergeSecrets(existingSecrets, { [key]: value });
 
-	// Publish updated secrets
-	await manager.publishSecrets(projectId, environment, updatedSecrets);
+	// Publish updated secrets with strictly newer monotonic timestamp
+	await manager.publishSecrets(projectId, environment, updatedSecrets, {
+		createdAt: getNextSecretTimestamp(observed?.createdAt),
+	});
 
 	console.log(`✓ Set ${key} in ${projectId}/${environment}`);
 	printPublicationWarning(manager);
@@ -270,14 +391,16 @@ async function setSecret(
 /**
  * Delete a secret.
  */
-async function deleteSecret(
+export async function deleteSecret(
 	manager: SecretManager,
 	projectId: string,
 	environment: string,
 	key: string,
 ): Promise<void> {
-	// Fetch existing secrets
-	const existingSecrets = (await manager.fetchSecrets(projectId, environment)) || {};
+	// Fetch observed state snapshot so rumor timestamps advance monotonically
+	const states = await manager.fetchAllSecretStates();
+	const observed = states.get(createDTag(projectId, environment));
+	const existingSecrets = observed?.secrets ?? {};
 
 	if (!(key in existingSecrets)) {
 		console.error(`Secret '${key}' not found in ${projectId}/${environment}`);
@@ -288,8 +411,10 @@ async function deleteSecret(
 	const updatedSecrets = { ...existingSecrets };
 	delete updatedSecrets[key];
 
-	// Publish updated secrets
-	await manager.publishSecrets(projectId, environment, updatedSecrets);
+	// Publish updated secrets with strictly newer monotonic timestamp
+	await manager.publishSecrets(projectId, environment, updatedSecrets, {
+		createdAt: getNextSecretTimestamp(observed?.createdAt),
+	});
 
 	console.log(`✓ Deleted ${key} from ${projectId}/${environment}`);
 	printPublicationWarning(manager);
@@ -319,8 +444,7 @@ async function downloadSecrets(
 		.map(([key, value]) => formatEnvLine(key, value))
 		.join('\n');
 	if (options.key) {
-		await Bun.write(options.key, `${content}\n`);
-		chmodSync(options.key, 0o600);
+		await writeSecretFileAtomically(options.key, `${content}\n`);
 		console.log(`✓ Downloaded secrets to ${options.key}`);
 	} else {
 		process.stdout.write(`${content}\n`);
@@ -330,7 +454,7 @@ async function downloadSecrets(
 /**
  * Upload secrets from a .env file.
  */
-async function uploadSecrets(
+export async function uploadSecrets(
 	manager: SecretManager,
 	projectId: string,
 	environment: string,
@@ -360,8 +484,10 @@ async function uploadSecrets(
 		process.exit(1);
 	}
 
-	// Fetch existing secrets to merge
-	const existingSecrets = (await manager.fetchSecrets(projectId, environment)) || {};
+	// Fetch observed state snapshot to merge and advance rumor timestamp monotonically
+	const states = await manager.fetchAllSecretStates();
+	const observed = states.get(createDTag(projectId, environment));
+	const existingSecrets = observed?.secrets ?? {};
 
 	// Merge with new secrets (new values overwrite existing)
 	const updatedSecrets = mergeSecrets(existingSecrets, parsedSecrets);
@@ -380,8 +506,10 @@ async function uploadSecrets(
 		console.log(`  Overwriting: ${overwrittenKeys.join(', ')}`);
 	}
 
-	// Publish updated secrets
-	await manager.publishSecrets(projectId, environment, updatedSecrets);
+	// Publish updated secrets with strictly newer monotonic timestamp
+	await manager.publishSecrets(projectId, environment, updatedSecrets, {
+		createdAt: getNextSecretTimestamp(observed?.createdAt),
+	});
 
 	console.log(`✓ Uploaded ${newKeys.length} secrets from ${envFile}`);
 	printPublicationWarning(manager);

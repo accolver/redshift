@@ -136,6 +136,7 @@ describe('spawned CLI bunker workflows', () => {
 		}
 		baseEnv.HOME = tempDir;
 		baseEnv.NODE_ENV = 'test';
+		baseEnv.REDSHIFT_ENABLE_TEST_OVERRIDES = '1';
 		baseEnv.REDSHIFT_CONFIG_DIR = configDir;
 		baseEnv.REDSHIFT_TEST_KEYCHAIN_BACKEND = 'file';
 		baseEnv.REDSHIFT_TEST_KEYCHAIN_FILE = join(configDir, 'test-keychain.json');

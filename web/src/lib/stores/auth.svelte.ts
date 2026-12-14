@@ -1,3 +1,4 @@
+import { isLocalhostHostname, isPrivateOrLinkLocalIpLiteral } from '$lib/crypto';
 import type { AuthState, EventTemplate, ProfileMetadata, SignedEvent } from '$lib/types/nostr';
 import { ResilientSimplePool } from '@redshift/rate-limiter';
 import { getPublicKey, nip19 } from 'nostr-tools';
@@ -37,25 +38,24 @@ export interface StoredBunkerConnection {
 
 const HEX_PUBKEY_PATTERN = /^[0-9a-f]{64}$/;
 const MAX_BUNKER_RELAYS = 16;
+export const BUNKER_RPC_TIMEOUT_MS = 30_000;
 
-function isLoopbackHost(hostname: string): boolean {
-	const normalized = hostname.replace(/^\[|\]$/g, '').toLowerCase();
-	return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1';
-}
-
-function isPrivateOrLinkLocalIpLiteral(hostname: string): boolean {
-	const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
-	if (host === '0.0.0.0' || host === '::') return true;
-	if (host.startsWith('10.') || host.startsWith('192.168.') || host.startsWith('169.254.')) {
-		return true;
+export async function withBunkerRpcTimeout<T>(
+	operation: Promise<T>,
+	label: string,
+	timeoutMs = BUNKER_RPC_TIMEOUT_MS,
+): Promise<T> {
+	let timerId: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const timeoutPromise = new Promise<never>((_, reject) => {
+			timerId = setTimeout(() => {
+				reject(new Error(`Bunker ${label} timed out after ${timeoutMs}ms`));
+			}, timeoutMs);
+		});
+		return await Promise.race([operation, timeoutPromise]);
+	} finally {
+		if (timerId !== undefined) clearTimeout(timerId);
 	}
-	const match172 = /^172\.(\d{1,3})\./.exec(host);
-	if (match172) {
-		const second = Number(match172[1]);
-		if (second >= 16 && second <= 31) return true;
-	}
-	if (/^(fc|fd|fe[89ab])/.test(host) && host.includes(':')) return true;
-	return false;
 }
 
 export function validateBunkerRelayUrls(relays: readonly string[]): string[] {
@@ -83,7 +83,7 @@ export function validateBunkerRelayUrls(relays: readonly string[]): string[] {
 		if (parsed.username || parsed.password) {
 			throw new Error('Bunker relay URL must not contain embedded credentials');
 		}
-		const loopback = isLoopbackHost(parsed.hostname);
+		const loopback = isLocalhostHostname(parsed.hostname);
 		if (parsed.protocol === 'ws:') {
 			if (!loopback) {
 				throw new Error('Insecure ws:// bunker relay URL is only allowed for localhost');
@@ -106,6 +106,16 @@ function guardBunkerPool(pool: ResilientSimplePool): ResilientSimplePool {
 		const safeRelays = validateBunkerRelayUrls(relays);
 		return (origSubscribeMany as (...args: unknown[]) => unknown)(safeRelays, ...rest);
 	}) as typeof pool.subscribeMany;
+
+	const origSubscribeMap = pool.subscribeMap.bind(pool);
+	pool.subscribeMap = ((
+		requests: { url: string; filter: Record<string, unknown> }[],
+		...rest: unknown[]
+	) => {
+		const urls = requests.map((req) => req.url);
+		validateBunkerRelayUrls(urls);
+		return (origSubscribeMap as (...args: unknown[]) => unknown)(requests, ...rest);
+	}) as typeof pool.subscribeMap;
 
 	const origPublish = pool.publish.bind(pool);
 	pool.publish = ((relays: string[], ...rest: unknown[]) => {
@@ -196,7 +206,70 @@ let activeBunkerSigner: BunkerSigner | null = null;
 
 // Active bunker pool instance (for cleanup on disconnect or error)
 let activeBunkerPool: ResilientSimplePool | null = null;
+// Active bunker local client secret key (zeroed on teardown/disconnect)
+let activeBunkerLocalKey: Uint8Array | null = null;
 let activeProfileSubscription: Subscription | null = null;
+
+// Monotonic counter incremented on every connect attempt and disconnect so stale
+// async handshakes cannot resurrect logged-out sessions or overwrite newer sessions.
+let authGeneration = 0;
+
+export function getAuthGeneration(): number {
+	return authGeneration;
+}
+
+class AuthFlowCancelledError extends Error {
+	constructor() {
+		super('Authentication flow superseded or cancelled');
+		this.name = 'AuthFlowCancelledError';
+	}
+}
+
+async function teardownActiveBunker(): Promise<void> {
+	const signer = activeBunkerSigner;
+	const pool = activeBunkerPool;
+	const localKey = activeBunkerLocalKey;
+	activeBunkerSigner = null;
+	activeBunkerPool = null;
+	activeBunkerLocalKey = null;
+
+	if (localKey) {
+		localKey.fill(0);
+	}
+	if (pool) {
+		try {
+			pool.beginClose();
+		} catch {
+			// Ignore cleanup errors
+		}
+	}
+	if (signer) {
+		try {
+			await signer.close();
+		} catch {
+			// Ignore cleanup errors
+		}
+	}
+	if (pool) {
+		try {
+			pool.destroy();
+		} catch {
+			// Ignore cleanup errors
+		}
+	}
+}
+
+function clearCompetingCredentials(keepMethod: 'nip07' | 'nsec' | 'bunker'): void {
+	if (!isSecureStorageAvailable()) return;
+	if (keepMethod !== 'nsec') {
+		secureRemove(NSEC_STORAGE_KEY);
+	}
+	if (keepMethod !== 'bunker') {
+		secureRemove(BUNKER_LOCAL_KEY);
+		secureRemove(BUNKER_CONNECTION_KEY);
+		secureRemove(LEGACY_BUNKER_URI_KEY);
+	}
+}
 
 // Auth state using $state rune
 let authState = $state<AuthState>({
@@ -215,9 +288,11 @@ let authRestorationAttempted = $state(false);
  * owned by connectAndSync, so profiles use the same active runtime/user relay set.
  */
 export function loadProfileFromEventStore(pubkey: string): void {
+	const generation = authGeneration;
 	activeProfileSubscription?.unsubscribe();
 	activeProfileSubscription = eventStore.profile(pubkey).subscribe({
 		next: (profile) => {
+			if (generation !== authGeneration) return;
 			if (!profile) return;
 			const metadata: ProfileMetadata = {};
 			if (typeof profile.name === 'string') metadata.name = profile.name;
@@ -228,6 +303,7 @@ export function loadProfileFromEventStore(pubkey: string): void {
 			authState.profile = metadata;
 		},
 		error: (error: unknown) => {
+			if (generation !== authGeneration) return;
 			console.error(
 				'Failed to load profile from EventStore:',
 				error instanceof Error ? error : new Error(String(error)),
@@ -252,13 +328,22 @@ export async function connectWithNip07(): Promise<boolean> {
 		return false;
 	}
 
+	const generation = ++authGeneration;
 	try {
 		if (!hasNip44Capabilities(window.nostr)) {
-			authState.error =
-				'This extension can sign events but cannot manage secrets. NIP-44 encrypt and decrypt support are required; use a bunker or nsec instead.';
+			if (generation === authGeneration) {
+				authState.error =
+					'This extension can sign events but cannot manage secrets. NIP-44 encrypt and decrypt support are required; use a bunker or nsec instead.';
+			}
 			return false;
 		}
+		await teardownActiveBunker();
+		if (generation !== authGeneration) return false;
+
 		const pubkey = await window.nostr!.getPublicKey();
+		if (generation !== authGeneration) return false;
+
+		clearCompetingCredentials('nip07');
 		authState = {
 			method: 'nip07',
 			pubkey,
@@ -269,8 +354,10 @@ export async function connectWithNip07(): Promise<boolean> {
 		loadProfileFromEventStore(pubkey);
 		return true;
 	} catch (err) {
-		const message = err instanceof Error ? err.message : 'Failed to connect';
-		authState.error = message;
+		if (generation === authGeneration) {
+			const message = err instanceof Error ? err.message : 'Failed to connect';
+			authState.error = message;
+		}
 		return false;
 	}
 }
@@ -308,13 +395,23 @@ function parseNsec(nsec: string): Uint8Array {
  * before being stored in sessionStorage. See secure-storage.ts for details.
  */
 export async function connectWithNsec(nsec: string): Promise<boolean> {
+	const generation = ++authGeneration;
+	let secretKey: Uint8Array | null = null;
 	try {
-		const secretKey = parseNsec(nsec);
+		secretKey = parseNsec(nsec);
 		const pubkey = getPublicKey(secretKey);
+
+		await teardownActiveBunker();
+		if (generation !== authGeneration) return false;
 
 		// Securely store the nsec (encrypted, cleared on tab close)
 		if (isSecureStorageAvailable()) {
 			await secureStore(NSEC_STORAGE_KEY, nsec);
+			if (generation !== authGeneration) {
+				secureRemove(NSEC_STORAGE_KEY);
+				return false;
+			}
+			clearCompetingCredentials('nsec');
 		}
 		// Note: If secure storage unavailable, we don't persist the key at all
 
@@ -328,9 +425,13 @@ export async function connectWithNsec(nsec: string): Promise<boolean> {
 		loadProfileFromEventStore(pubkey);
 		return true;
 	} catch (err) {
-		const message = err instanceof Error ? err.message : 'Invalid private key';
-		authState.error = message;
+		if (generation === authGeneration) {
+			const message = err instanceof Error ? err.message : 'Invalid private key';
+			authState.error = message;
+		}
 		return false;
+	} finally {
+		secretKey?.fill(0);
 	}
 }
 
@@ -345,9 +446,17 @@ export async function connectWithBunker(
 	bunkerUri: string,
 	options: { expectedUserPubkey?: string } = {},
 ): Promise<boolean> {
+	const generation = ++authGeneration;
+	let localSecretKey: Uint8Array | null = null;
+	let keepLocalKey = false;
+	let storedNewLocalKey = false;
 	try {
+		await teardownActiveBunker();
+		if (generation !== authGeneration) return false;
+
 		// Parse the bunker URI
 		const bunkerPointer = await parseBunkerInput(bunkerUri);
+		if (generation !== authGeneration) return false;
 		if (!bunkerPointer) {
 			throw new Error('Invalid bunker URI');
 		}
@@ -357,15 +466,20 @@ export async function connectWithBunker(
 		bunkerPointer.relays = validateBunkerRelayUrls(bunkerPointer.relays);
 
 		// Generate or retrieve a local secret key for the bunker session
-		let localSecretKey: Uint8Array;
 		if (isSecureStorageAvailable()) {
 			const storedLocalKey = await secureRetrieve(BUNKER_LOCAL_KEY);
+			if (generation !== authGeneration) return false;
 			if (storedLocalKey) {
 				localSecretKey = parseNsec(storedLocalKey);
 			} else {
 				localSecretKey = generateSecretKey();
 				const localNsec = nip19.nsecEncode(localSecretKey);
 				await secureStore(BUNKER_LOCAL_KEY, localNsec);
+				storedNewLocalKey = true;
+				if (generation !== authGeneration) {
+					secureRemove(BUNKER_LOCAL_KEY);
+					return false;
+				}
 			}
 		} else {
 			// Generate ephemeral key if secure storage unavailable
@@ -380,11 +494,13 @@ export async function connectWithBunker(
 				pool: pool as unknown as AbstractSimplePool,
 			});
 
-			// Connect to the bunker (this may prompt user approval in the bunker app)
-			await bunker.connect();
+			// Connect to the bunker (bounded by RPC timeout so a stalled relay cannot hang forever)
+			await withBunkerRpcTimeout(bunker.connect(), 'connect');
+			if (generation !== authGeneration) throw new AuthFlowCancelledError();
 
 			// Get and validate the user's pubkey from the bunker (nips#2227 identity pinning)
-			const pubkey = await bunker.getPublicKey();
+			const pubkey = await withBunkerRpcTimeout(bunker.getPublicKey(), 'getPublicKey');
+			if (generation !== authGeneration) throw new AuthFlowCancelledError();
 			if (typeof pubkey !== 'string' || !HEX_PUBKEY_PATTERN.test(pubkey)) {
 				throw new Error('Bunker returned an invalid user public key');
 			}
@@ -395,19 +511,27 @@ export async function connectWithBunker(
 			}
 
 			// Persist only the reusable pointer and pinned user pubkey. Never retain a one-time `secret=` value.
+			if (isSecureStorageAvailable()) {
+				const serializedConnection = serializeBunkerConnection({
+					pubkey: bunker.bp.pubkey,
+					relays: validateBunkerRelayUrls(bunker.bp.relays),
+					userPubkey: pubkey,
+				});
+				if (generation !== authGeneration) throw new AuthFlowCancelledError();
+				await secureStore(BUNKER_CONNECTION_KEY, serializedConnection);
+				if (generation !== authGeneration) {
+					secureRemove(BUNKER_CONNECTION_KEY);
+					if (storedNewLocalKey) secureRemove(BUNKER_LOCAL_KEY);
+					throw new AuthFlowCancelledError();
+				}
+				secureRemove(LEGACY_BUNKER_URI_KEY);
+				clearCompetingCredentials('bunker');
+			}
+
 			activeBunkerSigner = bunker;
 			activeBunkerPool = pool;
-			if (isSecureStorageAvailable()) {
-				await secureStore(
-					BUNKER_CONNECTION_KEY,
-					serializeBunkerConnection({
-						pubkey: bunker.bp.pubkey,
-						relays: validateBunkerRelayUrls(bunker.bp.relays),
-						userPubkey: pubkey,
-					}),
-				);
-				secureRemove(LEGACY_BUNKER_URI_KEY);
-			}
+			activeBunkerLocalKey = localSecretKey;
+			keepLocalKey = true;
 
 			authState = {
 				method: 'bunker',
@@ -421,6 +545,7 @@ export async function connectWithBunker(
 
 			return true;
 		} catch (error) {
+			pool.beginClose();
 			if (bunker) {
 				try {
 					await bunker.close();
@@ -429,12 +554,21 @@ export async function connectWithBunker(
 				}
 			}
 			pool.destroy();
+			if (error instanceof AuthFlowCancelledError) {
+				return false;
+			}
 			throw error;
 		}
 	} catch (err) {
-		const message = err instanceof Error ? err.message : 'Failed to connect to bunker';
-		authState.error = message;
+		if (generation === authGeneration) {
+			const message = err instanceof Error ? err.message : 'Failed to connect to bunker';
+			authState.error = message;
+		}
 		return false;
+	} finally {
+		if (!keepLocalKey && localSecretKey) {
+			localSecretKey.fill(0);
+		}
 	}
 }
 
@@ -442,27 +576,19 @@ export async function connectWithBunker(
  * Disconnect and clear auth state
  */
 export async function disconnect(): Promise<void> {
+	authGeneration += 1;
 	activeProfileSubscription?.unsubscribe();
 	activeProfileSubscription = null;
 
-	// Clean up bunker connection if active
-	if (activeBunkerSigner) {
-		try {
-			await activeBunkerSigner.close();
-		} catch {
-			// Ignore errors during cleanup
-		}
-		activeBunkerSigner = null;
-	}
+	// Clean up bunker connection, pool, and zero local client key
+	await teardownActiveBunker();
 
-	// Clean up bunker pool if active
-	if (activeBunkerPool) {
-		try {
-			activeBunkerPool.destroy();
-		} catch {
-			// Ignore errors during cleanup
-		}
-		activeBunkerPool = null;
+	// Also ensure secret store subscriptions and cached key material are purged
+	try {
+		const { unsubscribeFromSecrets } = await import('./secrets.svelte');
+		unsubscribeFromSecrets();
+	} catch {
+		// Ignore if secrets store is mocked or unavailable in isolated unit tests
 	}
 
 	let storageError: string | null = null;
@@ -499,18 +625,24 @@ export function clearError(): void {
  * Try to restore auth from secure storage (nsec or bunker)
  */
 export async function restoreAuth(): Promise<boolean> {
+	const generation = authGeneration;
 	try {
+		if (authState.isConnected) {
+			return true;
+		}
 		if (!isSecureStorageAvailable()) {
 			return false;
 		}
 
 		// First check for securely stored nsec
 		const storedNsec = await secureRetrieve(NSEC_STORAGE_KEY);
+		if (generation !== authGeneration || authState.isConnected) return false;
 		if (storedNsec) {
 			return connectWithNsec(storedNsec);
 		}
 
 		const storedConnection = await secureRetrieve(BUNKER_CONNECTION_KEY);
+		if (generation !== authGeneration || authState.isConnected) return false;
 		if (storedConnection) {
 			const parsed = parseStoredBunkerConnection(storedConnection);
 			if (!parsed) {
@@ -525,6 +657,7 @@ export async function restoreAuth(): Promise<boolean> {
 
 		// One-release migration for legacy records. Sanitize before reconnecting.
 		const legacyUri = await secureRetrieve(LEGACY_BUNKER_URI_KEY);
+		if (generation !== authGeneration || authState.isConnected) return false;
 		if (legacyUri) {
 			secureRemove(LEGACY_BUNKER_URI_KEY);
 			let pointer: BunkerPointer | null;
@@ -533,8 +666,13 @@ export async function restoreAuth(): Promise<boolean> {
 			} catch {
 				return false;
 			}
+			if (generation !== authGeneration || authState.isConnected) return false;
 			if (!pointer) return false;
 			await secureStore(BUNKER_CONNECTION_KEY, serializeBunkerConnection(pointer));
+			if (generation !== authGeneration || authState.isConnected) {
+				secureRemove(BUNKER_CONNECTION_KEY);
+				return false;
+			}
 			const connected = await connectWithBunker(
 				bunkerConnectionToUri({
 					version: 1,
@@ -542,7 +680,9 @@ export async function restoreAuth(): Promise<boolean> {
 					relays: pointer.relays,
 				}),
 			);
-			if (!connected) secureRemove(BUNKER_CONNECTION_KEY);
+			if (!connected && authGeneration === generation + 1) {
+				secureRemove(BUNKER_CONNECTION_KEY);
+			}
 			return connected;
 		}
 
@@ -568,12 +708,20 @@ export function isAuthRestorationAttempted(): boolean {
  * @returns The private key as Uint8Array, or null if not available
  */
 export async function getPrivateKey(): Promise<Uint8Array | null> {
-	if (authState.method !== 'nsec' || !authState.isConnected) {
+	if (authState.method !== 'nsec' || !authState.isConnected || !authState.pubkey) {
 		return null;
 	}
 
+	const generation = authGeneration;
+	const expectedPubkey = authState.pubkey;
 	const storedNsec = await secureRetrieve(NSEC_STORAGE_KEY);
-	if (!storedNsec) {
+	if (
+		!storedNsec ||
+		generation !== authGeneration ||
+		authState.method !== 'nsec' ||
+		!authState.isConnected ||
+		authState.pubkey !== expectedPubkey
+	) {
 		return null;
 	}
 
@@ -613,13 +761,35 @@ export function supportsEncryption(): boolean {
  * @returns Encrypt function or null if not supported
  */
 export function getEncryptFn(): ((pubkey: string, plaintext: string) => Promise<string>) | null {
-	if (authState.method === 'nip07' && window.nostr?.nip44) {
-		return (pubkey: string, plaintext: string) => window.nostr!.nip44!.encrypt(pubkey, plaintext);
+	if (authState.isConnected && authState.method === 'nip07' && window.nostr?.nip44) {
+		const generation = authGeneration;
+		return (pubkey: string, plaintext: string) => {
+			if (
+				generation !== authGeneration ||
+				!authState.isConnected ||
+				authState.method !== 'nip07' ||
+				!window.nostr?.nip44
+			) {
+				return Promise.reject(new Error('NIP-07 session ended'));
+			}
+			return window.nostr.nip44.encrypt(pubkey, plaintext);
+		};
 	}
 
-	if (authState.method === 'bunker' && activeBunkerSigner) {
-		return (pubkey: string, plaintext: string) =>
-			activeBunkerSigner!.nip44Encrypt(pubkey, plaintext);
+	if (authState.isConnected && authState.method === 'bunker' && activeBunkerSigner) {
+		const generation = authGeneration;
+		const signer = activeBunkerSigner;
+		return (pubkey: string, plaintext: string) => {
+			if (
+				generation !== authGeneration ||
+				!authState.isConnected ||
+				authState.method !== 'bunker' ||
+				activeBunkerSigner !== signer
+			) {
+				return Promise.reject(new Error('Bunker session ended'));
+			}
+			return withBunkerRpcTimeout(signer.nip44Encrypt(pubkey, plaintext), 'nip44Encrypt');
+		};
 	}
 
 	// nsec doesn't need this - it uses the direct wrapSecrets function
@@ -633,13 +803,35 @@ export function getEncryptFn(): ((pubkey: string, plaintext: string) => Promise<
  * @returns Decrypt function or null if not supported
  */
 export function getDecryptFn(): ((pubkey: string, ciphertext: string) => Promise<string>) | null {
-	if (authState.method === 'nip07' && window.nostr?.nip44) {
-		return (pubkey: string, ciphertext: string) => window.nostr!.nip44!.decrypt(pubkey, ciphertext);
+	if (authState.isConnected && authState.method === 'nip07' && window.nostr?.nip44) {
+		const generation = authGeneration;
+		return (pubkey: string, ciphertext: string) => {
+			if (
+				generation !== authGeneration ||
+				!authState.isConnected ||
+				authState.method !== 'nip07' ||
+				!window.nostr?.nip44
+			) {
+				return Promise.reject(new Error('NIP-07 session ended'));
+			}
+			return window.nostr.nip44.decrypt(pubkey, ciphertext);
+		};
 	}
 
-	if (authState.method === 'bunker' && activeBunkerSigner) {
-		return (pubkey: string, ciphertext: string) =>
-			activeBunkerSigner!.nip44Decrypt(pubkey, ciphertext);
+	if (authState.isConnected && authState.method === 'bunker' && activeBunkerSigner) {
+		const generation = authGeneration;
+		const signer = activeBunkerSigner;
+		return (pubkey: string, ciphertext: string) => {
+			if (
+				generation !== authGeneration ||
+				!authState.isConnected ||
+				authState.method !== 'bunker' ||
+				activeBunkerSigner !== signer
+			) {
+				return Promise.reject(new Error('Bunker session ended'));
+			}
+			return withBunkerRpcTimeout(signer.nip44Decrypt(pubkey, ciphertext), 'nip44Decrypt');
+		};
 	}
 
 	// nsec doesn't need this - it uses the direct unwrapGiftWrap function
@@ -661,6 +853,8 @@ export async function signEvent(event: EventTemplate): Promise<SignedEvent> {
 		throw new Error('Not authenticated');
 	}
 
+	const generation = authGeneration;
+
 	// Ensure event has created_at
 	const eventWithTimestamp = {
 		...event,
@@ -678,25 +872,36 @@ export async function signEvent(event: EventTemplate): Promise<SignedEvent> {
 	if (authState.method === 'nsec') {
 		// Sign locally using stored nsec
 		const storedNsec = await secureRetrieve(NSEC_STORAGE_KEY);
-		if (!storedNsec) {
+		if (
+			!storedNsec ||
+			generation !== authGeneration ||
+			!authState.isConnected ||
+			authState.method !== 'nsec'
+		) {
 			throw new Error('Private key not found in secure storage');
 		}
 
 		const secretKey = parseNsec(storedNsec);
-
-		// Use nostr-tools finalizeEvent which adds id, pubkey, and sig
-		const signedEvent = finalizeEvent(eventWithTimestamp, secretKey);
-
-		return signedEvent as SignedEvent;
+		try {
+			// Use nostr-tools finalizeEvent which adds id, pubkey, and sig
+			const signedEvent = finalizeEvent(eventWithTimestamp, secretKey);
+			return signedEvent as SignedEvent;
+		} finally {
+			secretKey.fill(0);
+		}
 	}
 
 	if (authState.method === 'bunker') {
 		// Use NIP-46 bunker for remote signing
-		if (!activeBunkerSigner) {
+		const signer = activeBunkerSigner;
+		if (!signer) {
 			throw new Error('Bunker connection not available');
 		}
 
-		const signedEvent = await activeBunkerSigner.signEvent(eventWithTimestamp);
+		const signedEvent = await withBunkerRpcTimeout(
+			signer.signEvent(eventWithTimestamp),
+			'signEvent',
+		);
 		return signedEvent as SignedEvent;
 	}
 

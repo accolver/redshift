@@ -14,13 +14,29 @@ __export(config_exports, {
   DB_PRUNE_TARGET_GB: () => DB_PRUNE_TARGET_GB,
   DB_PRUNING_ENABLED: () => DB_PRUNING_ENABLED,
   DB_SIZE_THRESHOLD_GB: () => DB_SIZE_THRESHOLD_GB,
+  IP_PUBLISH_RATE_LIMIT: () => IP_PUBLISH_RATE_LIMIT,
+  IP_REQ_RATE_LIMIT: () => IP_REQ_RATE_LIMIT,
+  MAX_AGGREGATE_SUBSCRIPTION_BYTES: () => MAX_AGGREGATE_SUBSCRIPTION_BYTES,
+  MAX_AUTH_ATTEMPTS: () => MAX_AUTH_ATTEMPTS,
+  MAX_AUTH_CONNECTIONS_PER_CLIENT: () => MAX_AUTH_CONNECTIONS_PER_CLIENT,
   MAX_CONTENT_LENGTH: () => MAX_CONTENT_LENGTH,
   MAX_EVENT_TAGS: () => MAX_EVENT_TAGS,
+  MAX_FILTERS_PER_REQ: () => MAX_FILTERS_PER_REQ,
+  MAX_FILTER_AUTHORS: () => MAX_FILTER_AUTHORS,
+  MAX_FILTER_IDS: () => MAX_FILTER_IDS,
+  MAX_FILTER_LIMIT: () => MAX_FILTER_LIMIT,
+  MAX_GLOBAL_AUTH_CONNECTIONS: () => MAX_GLOBAL_AUTH_CONNECTIONS,
   MAX_MESSAGE_LENGTH: () => MAX_MESSAGE_LENGTH,
   MAX_PREAUTH_HANDSHAKE_MS: () => MAX_PREAUTH_HANDSHAKE_MS,
+  MAX_PRINCIPAL_STORED_EVENTS: () => MAX_PRINCIPAL_STORED_EVENTS,
   MAX_PRINCIPAL_SUBSCRIPTIONS: () => MAX_PRINCIPAL_SUBSCRIPTIONS,
+  MAX_QUERY_CACHE_BYTES: () => MAX_QUERY_CACHE_BYTES,
+  MAX_QUERY_CACHE_ENTRY_BYTES: () => MAX_QUERY_CACHE_ENTRY_BYTES,
+  MAX_QUERY_CACHE_INDEX_ENTRIES: () => MAX_QUERY_CACHE_INDEX_ENTRIES,
+  MAX_SUBSCRIPTION_BYTES: () => MAX_SUBSCRIPTION_BYTES,
   MAX_TAG_VALUE_LENGTH: () => MAX_TAG_VALUE_LENGTH,
   PAY_TO_RELAY_ENABLED: () => PAY_TO_RELAY_ENABLED,
+  PREAUTH_RATE_LIMIT: () => PREAUTH_RATE_LIMIT,
   PUBKEY_RATE_LIMIT: () => PUBKEY_RATE_LIMIT,
   RELAY_ACCESS_PRICE_SATS: () => RELAY_ACCESS_PRICE_SATS,
   REQ_RATE_LIMIT: () => REQ_RATE_LIMIT,
@@ -55,11 +71,24 @@ var RELAY_ACCESS_PRICE_SATS = 12121;
 var AUTH_REQUIRED = true;
 var AUTH_TIMEOUT_MS = 6e5;
 var MAX_PREAUTH_HANDSHAKE_MS = 3e4;
+var MAX_AUTH_ATTEMPTS = 5;
 var MAX_PRINCIPAL_SUBSCRIPTIONS = 100;
+var MAX_FILTERS_PER_REQ = 10;
+var MAX_FILTER_IDS = 64;
+var MAX_FILTER_AUTHORS = 64;
+var MAX_FILTER_LIMIT = 500;
+var MAX_SUBSCRIPTION_BYTES = 4096;
+var MAX_AGGREGATE_SUBSCRIPTION_BYTES = 8 * 1024 * 1024;
 var MAX_MESSAGE_LENGTH = 524288;
 var MAX_EVENT_TAGS = 100;
 var MAX_CONTENT_LENGTH = 7e4;
 var MAX_TAG_VALUE_LENGTH = 1024;
+var MAX_PRINCIPAL_STORED_EVENTS = 1e4;
+var MAX_AUTH_CONNECTIONS_PER_CLIENT = 25;
+var MAX_GLOBAL_AUTH_CONNECTIONS = 5e3;
+var MAX_QUERY_CACHE_BYTES = 8 * 1024 * 1024;
+var MAX_QUERY_CACHE_ENTRY_BYTES = 1 * 1024 * 1024;
+var MAX_QUERY_CACHE_INDEX_ENTRIES = 1e4;
 var relayInfo = {
   name: "Redshift Managed Relay Candidate",
   description: "Development candidate; no Cloud subscription, retention guarantee, or SLA is launched.",
@@ -101,7 +130,10 @@ var blockedTags = /* @__PURE__ */ new Set([]);
 var allowedTags = /* @__PURE__ */ new Set([]);
 var PUBKEY_RATE_LIMIT = { rate: 50 / 6e4, capacity: 50 };
 var REQ_RATE_LIMIT = { rate: 500 / 6e4, capacity: 500 };
-var excludedRateLimitKinds = /* @__PURE__ */ new Set([3, 10002]);
+var PREAUTH_RATE_LIMIT = { rate: 10 / 6e4, capacity: 10 };
+var IP_PUBLISH_RATE_LIMIT = { rate: 150 / 6e4, capacity: 150 };
+var IP_REQ_RATE_LIMIT = { rate: 1500 / 6e4, capacity: 1500 };
+var excludedRateLimitKinds = /* @__PURE__ */ new Set([]);
 var DB_PRUNING_ENABLED = false;
 var DB_SIZE_THRESHOLD_GB = 9;
 var DB_PRUNE_BATCH_SIZE = 1e3;
@@ -2780,8 +2812,8 @@ var _RateLimiter = class _RateLimiter {
   }
   refill() {
     const now = Date.now();
-    const elapsedTime = now - this.lastRefillTime;
-    const tokensToAdd = Math.floor(elapsedTime * this.fillRate);
+    const elapsedTime = Math.max(0, now - this.lastRefillTime);
+    const tokensToAdd = elapsedTime * this.fillRate;
     this.tokens = Math.min(this.capacity, this.tokens + tokensToAdd);
     this.lastRefillTime = now;
   }
@@ -2866,9 +2898,19 @@ var PrincipalQuotaRegistry = _PrincipalQuotaRegistry;
 var REDSHIFT_GIFT_WRAP_KIND = 1059;
 var REDSHIFT_SECRET_KIND = 30078;
 var REDSHIFT_TYPE_TAG = "redshift-secrets";
-var PUBKEY2 = /^[0-9a-f]{64}$/;
+var HEX_64 = /^[0-9a-f]{64}$/;
 var TEXT_ENCODER = new TextEncoder();
 var MAX_TAG_ELEMENTS = 16;
+var ALLOWED_READ_FILTER_KEYS = /* @__PURE__ */ new Set([
+  "kinds",
+  "#p",
+  "#t",
+  "since",
+  "until",
+  "limit",
+  "ids",
+  "authors"
+]);
 function validateMessageByteLength(byteLength) {
   return Number.isFinite(byteLength) && byteLength >= 0 && byteLength <= MAX_MESSAGE_LENGTH;
 }
@@ -2902,7 +2944,7 @@ function getRedshiftRecipient(event) {
   const recipientTags = event.tags.filter((tag) => tag[0] === "p");
   const typeTags = event.tags.filter((tag) => tag[0] === "t" && tag[1] === REDSHIFT_TYPE_TAG);
   const recipient = recipientTags[0]?.[1];
-  if (recipientTags.length !== 1 || !recipient || !PUBKEY2.test(recipient)) return null;
+  if (recipientTags.length !== 1 || !recipient || !HEX_64.test(recipient)) return null;
   if (typeTags.length !== 1) return null;
   return recipient;
 }
@@ -2922,21 +2964,115 @@ function authorizeEventWrite(event, authenticatedPrincipal) {
   return event.pubkey === authenticatedPrincipal ? { allowed: true, principal: event.pubkey } : { allowed: false, reason: "event author does not match authenticated principal" };
 }
 __name(authorizeEventWrite, "authorizeEventWrite");
-function authorizeReadFilters(filters, authenticatedPrincipal) {
+function sanitizeReadFilters(filters, authenticatedPrincipal) {
   if (!authenticatedPrincipal) return { allowed: false, reason: "authentication required" };
   if (!Array.isArray(filters) || filters.length === 0) {
     return { allowed: false, reason: "at least one filter is required" };
   }
+  if (filters.length > MAX_FILTERS_PER_REQ) {
+    return {
+      allowed: false,
+      reason: `too many filters (max ${MAX_FILTERS_PER_REQ})`
+    };
+  }
+  const sanitizedFilters = [];
   for (const value of filters) {
     if (value === null || typeof value !== "object" || Array.isArray(value)) {
       return invalidReadFilterDecision();
     }
     const filter = value;
+    for (const key of Object.keys(filter)) {
+      if (!ALLOWED_READ_FILTER_KEYS.has(key)) {
+        return {
+          allowed: false,
+          reason: `unsupported filter key: ${key}`
+        };
+      }
+    }
     if (!hasExactFilterValues(filter.kinds, [REDSHIFT_GIFT_WRAP_KIND]) || !hasExactFilterValues(filter["#p"], [authenticatedPrincipal]) || !hasExactFilterValues(filter["#t"], [REDSHIFT_TYPE_TAG])) {
       return invalidReadFilterDecision();
     }
+    const sanitized = {
+      kinds: [REDSHIFT_GIFT_WRAP_KIND],
+      "#p": [authenticatedPrincipal],
+      "#t": [REDSHIFT_TYPE_TAG]
+    };
+    if (filter.ids !== void 0) {
+      if (!Array.isArray(filter.ids) || filter.ids.length > MAX_FILTER_IDS) {
+        return {
+          allowed: false,
+          reason: `invalid or oversized ids filter (max ${MAX_FILTER_IDS})`
+        };
+      }
+      const ids = [];
+      for (const id of filter.ids) {
+        if (typeof id !== "string" || !HEX_64.test(id)) {
+          return { allowed: false, reason: "invalid event ID format in filter" };
+        }
+        ids.push(id);
+      }
+      sanitized.ids = ids;
+    }
+    if (filter.authors !== void 0) {
+      if (!Array.isArray(filter.authors) || filter.authors.length > MAX_FILTER_AUTHORS) {
+        return {
+          allowed: false,
+          reason: `invalid or oversized authors filter (max ${MAX_FILTER_AUTHORS})`
+        };
+      }
+      const authors = [];
+      for (const author of filter.authors) {
+        if (typeof author !== "string" || !HEX_64.test(author)) {
+          return { allowed: false, reason: "invalid author pubkey format in filter" };
+        }
+        authors.push(author);
+      }
+      sanitized.authors = authors;
+    }
+    if (filter.since !== void 0) {
+      if (typeof filter.since !== "number" || !Number.isSafeInteger(filter.since) || filter.since < 0) {
+        return { allowed: false, reason: "invalid filter since value" };
+      }
+      sanitized.since = filter.since;
+    }
+    if (filter.until !== void 0) {
+      if (typeof filter.until !== "number" || !Number.isSafeInteger(filter.until) || filter.until < 0) {
+        return { allowed: false, reason: "invalid filter until value" };
+      }
+      sanitized.until = filter.until;
+    }
+    if (filter.limit !== void 0) {
+      if (typeof filter.limit !== "number" || !Number.isSafeInteger(filter.limit) || filter.limit < 1) {
+        return {
+          allowed: false,
+          reason: "filter limit must be a positive safe integer"
+        };
+      }
+      sanitized.limit = Math.min(filter.limit, MAX_FILTER_LIMIT);
+    } else {
+      sanitized.limit = MAX_FILTER_LIMIT;
+    }
+    sanitizedFilters.push(sanitized);
   }
-  return { allowed: true, principal: authenticatedPrincipal };
+  const serializedBytes = TEXT_ENCODER.encode(JSON.stringify(sanitizedFilters)).byteLength;
+  if (serializedBytes > MAX_SUBSCRIPTION_BYTES) {
+    return {
+      allowed: false,
+      reason: `subscription filter payload exceeds ${MAX_SUBSCRIPTION_BYTES} bytes`
+    };
+  }
+  return {
+    allowed: true,
+    principal: authenticatedPrincipal,
+    filters: sanitizedFilters,
+    serializedBytes
+  };
+}
+__name(sanitizeReadFilters, "sanitizeReadFilters");
+function authorizeReadFilters(filters, authenticatedPrincipal) {
+  const result = sanitizeReadFilters(filters, authenticatedPrincipal);
+  if (!result.allowed) return result;
+  return { allowed: true, principal: result.principal };
 }
 __name(authorizeReadFilters, "authorizeReadFilters");
 function hasExactFilterValues(value, expected) {
@@ -2978,11 +3114,30 @@ var {
   DB_SIZE_THRESHOLD_GB: DB_SIZE_THRESHOLD_GB2,
   DB_PRUNE_BATCH_SIZE: DB_PRUNE_BATCH_SIZE2,
   DB_PRUNE_TARGET_GB: DB_PRUNE_TARGET_GB2,
-  pruneProtectedKinds: pruneProtectedKinds2
+  pruneProtectedKinds: pruneProtectedKinds2,
+  MAX_FILTERS_PER_REQ: MAX_FILTERS_PER_REQ2,
+  MAX_FILTER_LIMIT: MAX_FILTER_LIMIT2,
+  MAX_PRINCIPAL_STORED_EVENTS: MAX_PRINCIPAL_STORED_EVENTS2
 } = config_exports;
-var GLOBAL_MAX_EVENTS = 500;
+var GLOBAL_MAX_EVENTS = MAX_FILTER_LIMIT2;
 var MAX_QUERY_COMPLEXITY = 1e3;
 var CHUNK_SIZE = 500;
+function normalizeFilterLimit(limit, maxLimit = GLOBAL_MAX_EVENTS) {
+  if (limit === void 0) return maxLimit;
+  if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1) {
+    throw new Error("Invalid filter limit: must be a positive safe integer");
+  }
+  return Math.min(limit, maxLimit);
+}
+__name(normalizeFilterLimit, "normalizeFilterLimit");
+function prioritizeDirectTags(tags) {
+  return [...tags].sort((a, b) => {
+    if (a.name === "p" && b.name !== "p") return -1;
+    if (b.name === "p" && a.name !== "p") return 1;
+    return 0;
+  });
+}
+__name(prioritizeDirectTags, "prioritizeDirectTags");
 function getErrorMessage(error) {
   return error instanceof Error ? error.message : String(error);
 }
@@ -3257,10 +3412,10 @@ function shouldCheckForDuplicates(kind) {
   return enableAntiSpam2 && antiSpamKinds2.has(kind);
 }
 __name(shouldCheckForDuplicates, "shouldCheckForDuplicates");
-async function hasPaidForRelay(pubkey, env) {
-  if (!PAY_TO_RELAY_ENABLED2) return true;
+async function hasPaidForRelay(pubkey, env, payToRelayEnabled = PAY_TO_RELAY_ENABLED2) {
+  if (!payToRelayEnabled) return true;
   try {
-    const session = env.RELAY_DATABASE.withSession("first-unconstrained");
+    const session = env.RELAY_DATABASE.withSession("first-primary");
     const result = await session.prepare("SELECT pubkey FROM paid_pubkeys WHERE pubkey = ? LIMIT 1").bind(pubkey).first();
     return result !== null;
   } catch (error) {
@@ -3424,7 +3579,7 @@ function calculateQueryComplexity(filter) {
   return complexity;
 }
 __name(calculateQueryComplexity, "calculateQueryComplexity");
-async function processEvent(event, env) {
+async function processEvent(event, env, accountPrincipal, options) {
   try {
     const session = env.RELAY_DATABASE.withSession("first-primary");
     const existingEvent = await session.prepare("SELECT id FROM events WHERE id = ? LIMIT 1").bind(event.id).first();
@@ -3436,30 +3591,40 @@ async function processEvent(event, env) {
         bookmark: session.getBookmark() ?? void 0
       };
     }
-    if (event.kind !== 1059 && checkValidNip052 && event.kind !== 0) {
-      const isValidNIP05 = await validateNIP05FromKind0(event.pubkey, env);
+    const principal = accountPrincipal ?? event.pubkey;
+    const nip05Enabled = options?.checkNip05 ?? checkValidNip052;
+    if (nip05Enabled && event.kind !== 0) {
+      const validator = options?.validateNip05Fn ?? validateNIP05FromKind0;
+      const isValidNIP05 = await validator(principal, env);
       if (!isValidNIP05) {
-        console.error(`Event denied. NIP-05 validation failed for pubkey ${event.pubkey}.`);
+        console.error(`Event denied. NIP-05 validation failed for principal ${principal}.`);
         return { success: false, message: "invalid: NIP-05 validation failed" };
       }
     }
     if (event.kind === 5) {
       return await processDeletionEvent(event, env);
     }
-    return await saveEventToDatabase(event, env);
+    return await saveEventToDatabase(
+      event,
+      env,
+      principal,
+      options?.maxStoredEvents ?? MAX_PRINCIPAL_STORED_EVENTS2
+    );
   } catch (error) {
     console.error(`Error processing event: ${getErrorMessage(error)}`);
     return { success: false, message: "error: internal event processing failed" };
   }
 }
 __name(processEvent, "processEvent");
-async function saveEventToDatabase(event, env) {
+async function saveEventToDatabase(event, env, accountPrincipal, maxStoredEvents = MAX_PRINCIPAL_STORED_EVENTS2) {
   try {
-    const cache = caches.default;
+    const cache = typeof caches !== "undefined" ? caches.default : null;
     const cacheKey = new Request(`https://event-cache/${event.id}`);
-    const cached = await cache.match(cacheKey);
-    if (cached) {
-      return { success: false, message: "duplicate: event already exists" };
+    if (cache) {
+      const cached = await cache.match(cacheKey);
+      if (cached) {
+        return { success: false, message: "duplicate: event already exists" };
+      }
     }
     const session = env.RELAY_DATABASE.withSession("first-primary");
     const existingEvent = await session.prepare("SELECT id FROM events WHERE id = ? LIMIT 1").bind(event.id).first();
@@ -3469,6 +3634,18 @@ async function saveEventToDatabase(event, env) {
         message: "duplicate: event already exists",
         bookmark: session.getBookmark() ?? void 0
       };
+    }
+    const principal = accountPrincipal ?? event.pubkey;
+    if (maxStoredEvents > 0) {
+      const countRow = event.kind === 1059 ? await session.prepare("SELECT COUNT(*) as count FROM events WHERE kind = 1059 AND tag_p = ?").bind(principal).first() : await session.prepare("SELECT COUNT(*) as count FROM events WHERE pubkey = ?").bind(principal).first();
+      const storedCount = Number(countRow?.count ?? 0);
+      if (Number.isFinite(storedCount) && storedCount >= maxStoredEvents) {
+        return {
+          success: false,
+          message: "rate-limited: principal storage quota exceeded",
+          bookmark: session.getBookmark() ?? void 0
+        };
+      }
     }
     let contentHash = null;
     if (shouldCheckForDuplicates(event.kind)) {
@@ -3592,14 +3769,16 @@ async function saveEventToDatabase(event, env) {
         ON CONFLICT(hash) DO NOTHING
       `).bind(contentHash, event.id, event.pubkey, event.created_at).run();
     }
-    await cache.put(
-      cacheKey,
-      new Response("cached", {
-        headers: {
-          "Cache-Control": "max-age=3600"
-        }
-      })
-    );
+    if (cache) {
+      await cache.put(
+        cacheKey,
+        new Response("cached", {
+          headers: {
+            "Cache-Control": "max-age=3600"
+          }
+        })
+      );
+    }
     console.log(`Event ${event.id} saved directly to database`);
     return {
       success: true,
@@ -3692,9 +3871,10 @@ function buildCountQuery(filter) {
       otherTags.push({ name: tagName, values });
     }
   }
-  if (directTags.length > 0 && otherTags.length === 0) {
-    if (directTags.length === 1) {
-      const tagFilter = directTags[0];
+  const orderedDirectTags = prioritizeDirectTags(directTags);
+  if (orderedDirectTags.length > 0 && otherTags.length === 0) {
+    if (orderedDirectTags.length === 1) {
+      const tagFilter = orderedDirectTags[0];
       let sql2 = `SELECT COUNT(DISTINCT e.id) as count FROM events e
         INNER JOIN event_tags_cache_multi m ON e.id = m.event_id
         WHERE m.tag_type = ? AND m.tag_value IN (${tagFilter.values.map(() => "?").join(",")})`;
@@ -3707,17 +3887,17 @@ function buildCountQuery(filter) {
         sql2 += ` AND e.kind IN (${filter.kinds.map(() => "?").join(",")})`;
         params.push(...filter.kinds);
       }
-      if (filter.since) {
+      if (filter.since !== void 0) {
         sql2 += " AND e.created_at >= ?";
         params.push(filter.since);
       }
-      if (filter.until) {
+      if (filter.until !== void 0) {
         sql2 += " AND e.created_at <= ?";
         params.push(filter.until);
       }
       return { sql: sql2, params };
     } else {
-      const tagJoins = directTags.map((t, i) => {
+      const tagJoins = orderedDirectTags.map((t, i) => {
         const alias = `m${i}`;
         const placeholders = t.values.map(() => "?").join(",");
         return `INNER JOIN event_tags_cache_multi ${alias} ON e.id = ${alias}.event_id AND ${alias}.tag_type = ? AND ${alias}.tag_value IN (${placeholders})`;
@@ -3725,7 +3905,7 @@ function buildCountQuery(filter) {
       let sql2 = `SELECT COUNT(DISTINCT e.id) as count FROM events e
         ${tagJoins}
         WHERE 1=1`;
-      for (const tagFilter of directTags) {
+      for (const tagFilter of orderedDirectTags) {
         params.push(tagFilter.name, ...tagFilter.values);
       }
       if (filter.authors && filter.authors.length > 0) {
@@ -3736,74 +3916,50 @@ function buildCountQuery(filter) {
         sql2 += ` AND e.kind IN (${filter.kinds.map(() => "?").join(",")})`;
         params.push(...filter.kinds);
       }
-      if (filter.since) {
+      if (filter.since !== void 0) {
         sql2 += " AND e.created_at >= ?";
         params.push(filter.since);
       }
-      if (filter.until) {
+      if (filter.until !== void 0) {
         sql2 += " AND e.created_at <= ?";
         params.push(filter.until);
       }
       return { sql: sql2, params };
     }
   }
-  if (directTags.length > 0 || otherTags.length > 0) {
-    const allTags = [...directTags, ...otherTags];
-    if (allTags.length === 1) {
-      const tagFilter = allTags[0];
-      let sql2 = `SELECT COUNT(DISTINCT e.id) as count FROM events e
-        INNER JOIN tags t ON e.id = t.event_id
-        WHERE t.tag_name = ? AND t.tag_value IN (${tagFilter.values.map(() => "?").join(",")})`;
-      params.push(tagFilter.name, ...tagFilter.values);
-      if (filter.authors && filter.authors.length > 0) {
-        sql2 += ` AND e.pubkey IN (${filter.authors.map(() => "?").join(",")})`;
-        params.push(...filter.authors);
-      }
-      if (filter.kinds && filter.kinds.length > 0) {
-        sql2 += ` AND e.kind IN (${filter.kinds.map(() => "?").join(",")})`;
-        params.push(...filter.kinds);
-      }
-      if (filter.since) {
-        sql2 += " AND e.created_at >= ?";
-        params.push(filter.since);
-      }
-      if (filter.until) {
-        sql2 += " AND e.created_at <= ?";
-        params.push(filter.until);
-      }
-      return { sql: sql2, params };
-    } else {
-      const tagConditions = allTags.map((t) => {
-        const placeholders = t.values.map(() => "?").join(",");
-        return `(t.tag_name = ? AND t.tag_value IN (${placeholders}))`;
-      }).join(" OR ");
-      for (const tagFilter of allTags) {
-        params.push(tagFilter.name, ...tagFilter.values);
-      }
-      let sql2 = `SELECT COUNT(DISTINCT e.id) as count FROM events e
-        INNER JOIN tags t ON e.id = t.event_id
-        WHERE ${tagConditions}`;
-      if (filter.authors && filter.authors.length > 0) {
-        sql2 += ` AND e.pubkey IN (${filter.authors.map(() => "?").join(",")})`;
-        params.push(...filter.authors);
-      }
-      if (filter.kinds && filter.kinds.length > 0) {
-        sql2 += ` AND e.kind IN (${filter.kinds.map(() => "?").join(",")})`;
-        params.push(...filter.kinds);
-      }
-      if (filter.since) {
-        sql2 += " AND e.created_at >= ?";
-        params.push(filter.since);
-      }
-      if (filter.until) {
-        sql2 += " AND e.created_at <= ?";
-        params.push(filter.until);
-      }
-      sql2 += ` GROUP BY e.id HAVING COUNT(DISTINCT t.tag_name) = ?`;
-      params.push(allTags.length);
-      sql2 = `SELECT COUNT(*) as count FROM (${sql2})`;
-      return { sql: sql2, params };
+  if (orderedDirectTags.length > 0 || otherTags.length > 0) {
+    const directJoins = orderedDirectTags.map((t, i) => {
+      const alias = `m${i}`;
+      const placeholders = t.values.map(() => "?").join(",");
+      params.push(t.name, ...t.values);
+      return `INNER JOIN event_tags_cache_multi ${alias} ON e.id = ${alias}.event_id AND ${alias}.tag_type = ? AND ${alias}.tag_value IN (${placeholders})`;
+    });
+    const otherJoins = otherTags.map((t, i) => {
+      const alias = `t${i}`;
+      const placeholders = t.values.map(() => "?").join(",");
+      params.push(t.name, ...t.values);
+      return `INNER JOIN tags ${alias} ON e.id = ${alias}.event_id AND ${alias}.tag_name = ? AND ${alias}.tag_value IN (${placeholders})`;
+    });
+    let sql2 = `SELECT COUNT(DISTINCT e.id) as count FROM events e
+        ${[...directJoins, ...otherJoins].join("\n        ")}
+        WHERE 1=1`;
+    if (filter.authors && filter.authors.length > 0) {
+      sql2 += ` AND e.pubkey IN (${filter.authors.map(() => "?").join(",")})`;
+      params.push(...filter.authors);
     }
+    if (filter.kinds && filter.kinds.length > 0) {
+      sql2 += ` AND e.kind IN (${filter.kinds.map(() => "?").join(",")})`;
+      params.push(...filter.kinds);
+    }
+    if (filter.since !== void 0) {
+      sql2 += " AND e.created_at >= ?";
+      params.push(filter.since);
+    }
+    if (filter.until !== void 0) {
+      sql2 += " AND e.created_at <= ?";
+      params.push(filter.until);
+    }
+    return { sql: sql2, params };
   }
   let sql = "SELECT COUNT(*) as count FROM events";
   if (filter.ids && filter.ids.length > 0) {
@@ -3832,7 +3988,8 @@ function buildCountQuery(filter) {
   return { sql, params };
 }
 __name(buildCountQuery, "buildCountQuery");
-function buildQuery(filter) {
+function buildQuery(filter, maxLimit = GLOBAL_MAX_EVENTS) {
+  const safeLimit = normalizeFilterLimit(filter.limit, maxLimit);
   const params = [];
   const conditions = [];
   let tagCount = 0;
@@ -3847,11 +4004,12 @@ function buildQuery(filter) {
       otherTags.push({ name: tagName, values });
     }
   }
-  if (directTags.length > 0 && otherTags.length === 0) {
+  const orderedDirectTags = prioritizeDirectTags(directTags);
+  if (orderedDirectTags.length > 0 && otherTags.length === 0) {
     let sql2;
     const whereConditions = [];
-    if (directTags.length === 1) {
-      const tagFilter = directTags[0];
+    if (orderedDirectTags.length === 1) {
+      const tagFilter = orderedDirectTags[0];
       const hasKinds2 = filter.kinds && filter.kinds.length > 0;
       let indexHint2 = "";
       if (hasKinds2 && filter.kinds.length <= 10) {
@@ -3864,7 +4022,7 @@ function buildQuery(filter) {
         WHERE m.tag_type = ? AND m.tag_value IN (${tagFilter.values.map(() => "?").join(",")})`;
       params.push(tagFilter.name, ...tagFilter.values);
     } else {
-      const tagConditions = directTags.map((t, i) => {
+      const tagConditions = orderedDirectTags.map((t, i) => {
         const alias = `m${i}`;
         const placeholders = t.values.map(() => "?").join(",");
         return `INNER JOIN event_tags_cache_multi ${alias} ON e.id = ${alias}.event_id AND ${alias}.tag_type = ? AND ${alias}.tag_value IN (${placeholders})`;
@@ -3872,7 +4030,7 @@ function buildQuery(filter) {
       sql2 = `SELECT DISTINCT e.* FROM events e
         ${tagConditions}
         WHERE 1=1`;
-      for (const tagFilter of directTags) {
+      for (const tagFilter of orderedDirectTags) {
         params.push(tagFilter.name, ...tagFilter.values);
       }
     }
@@ -3888,11 +4046,11 @@ function buildQuery(filter) {
       whereConditions.push(`e.kind IN (${filter.kinds.map(() => "?").join(",")})`);
       params.push(...filter.kinds);
     }
-    if (filter.since) {
+    if (filter.since !== void 0) {
       whereConditions.push("e.created_at >= ?");
       params.push(filter.since);
     }
-    if (filter.until) {
+    if (filter.until !== void 0) {
       whereConditions.push("e.created_at <= ?");
       params.push(filter.until);
     }
@@ -3905,61 +4063,25 @@ function buildQuery(filter) {
       sql2 += " AND " + whereConditions.join(" AND ");
     }
     sql2 += " ORDER BY e.created_at DESC LIMIT ?";
-    params.push(Math.min(filter.limit || 500, 500));
+    params.push(safeLimit);
     return { sql: sql2, params };
   }
   if (tagCount > 0) {
-    const allTags = [...directTags, ...otherTags];
-    if (allTags.length === 1) {
-      const tagFilter = allTags[0];
-      let sql3 = `SELECT e.* FROM events e
-        INNER JOIN tags t ON e.id = t.event_id
-        WHERE t.tag_name = ? AND t.tag_value IN (${tagFilter.values.map(() => "?").join(",")})`;
-      params.push(tagFilter.name, ...tagFilter.values);
-      const whereConditions2 = [];
-      if (filter.ids && filter.ids.length > 0) {
-        whereConditions2.push(`e.id IN (${filter.ids.map(() => "?").join(",")})`);
-        params.push(...filter.ids);
-      }
-      if (filter.authors && filter.authors.length > 0) {
-        whereConditions2.push(`e.pubkey IN (${filter.authors.map(() => "?").join(",")})`);
-        params.push(...filter.authors);
-      }
-      if (filter.kinds && filter.kinds.length > 0) {
-        whereConditions2.push(`e.kind IN (${filter.kinds.map(() => "?").join(",")})`);
-        params.push(...filter.kinds);
-      }
-      if (filter.since) {
-        whereConditions2.push("e.created_at >= ?");
-        params.push(filter.since);
-      }
-      if (filter.until) {
-        whereConditions2.push("e.created_at <= ?");
-        params.push(filter.until);
-      }
-      if (filter.cursor) {
-        const [timestamp, lastId] = filter.cursor.split(":");
-        whereConditions2.push("(e.created_at < ? OR (e.created_at = ? AND e.id > ?))");
-        params.push(Number.parseInt(timestamp), Number.parseInt(timestamp), lastId);
-      }
-      if (whereConditions2.length > 0) {
-        sql3 += " AND " + whereConditions2.join(" AND ");
-      }
-      sql3 += " ORDER BY e.created_at DESC";
-      sql3 += " LIMIT ?";
-      params.push(Math.min(filter.limit || 500, 500));
-      return { sql: sql3, params };
-    }
-    const tagConditions = allTags.map((t) => {
+    const directJoins = orderedDirectTags.map((t, i) => {
+      const alias = `m${i}`;
       const placeholders = t.values.map(() => "?").join(",");
-      return `(t.tag_name = ? AND t.tag_value IN (${placeholders}))`;
-    }).join(" OR ");
-    for (const tagFilter of allTags) {
-      params.push(tagFilter.name, ...tagFilter.values);
-    }
-    let sql2 = `SELECT e.* FROM events e
-      INNER JOIN tags t ON e.id = t.event_id
-      WHERE ${tagConditions}`;
+      params.push(t.name, ...t.values);
+      return `INNER JOIN event_tags_cache_multi ${alias} ON e.id = ${alias}.event_id AND ${alias}.tag_type = ? AND ${alias}.tag_value IN (${placeholders})`;
+    });
+    const otherJoins = otherTags.map((t, i) => {
+      const alias = `t${i}`;
+      const placeholders = t.values.map(() => "?").join(",");
+      params.push(t.name, ...t.values);
+      return `INNER JOIN tags ${alias} ON e.id = ${alias}.event_id AND ${alias}.tag_name = ? AND ${alias}.tag_value IN (${placeholders})`;
+    });
+    let sql2 = `SELECT DISTINCT e.* FROM events e
+      ${[...directJoins, ...otherJoins].join("\n      ")}
+      WHERE 1=1`;
     const whereConditions = [];
     if (filter.ids && filter.ids.length > 0) {
       whereConditions.push(`e.id IN (${filter.ids.map(() => "?").join(",")})`);
@@ -3973,11 +4095,11 @@ function buildQuery(filter) {
       whereConditions.push(`e.kind IN (${filter.kinds.map(() => "?").join(",")})`);
       params.push(...filter.kinds);
     }
-    if (filter.since) {
+    if (filter.since !== void 0) {
       whereConditions.push("e.created_at >= ?");
       params.push(filter.since);
     }
-    if (filter.until) {
+    if (filter.until !== void 0) {
       whereConditions.push("e.created_at <= ?");
       params.push(filter.until);
     }
@@ -3989,12 +4111,9 @@ function buildQuery(filter) {
     if (whereConditions.length > 0) {
       sql2 += " AND " + whereConditions.join(" AND ");
     }
-    sql2 += " GROUP BY e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content, e.sig";
-    sql2 += ` HAVING COUNT(DISTINCT t.tag_name) = ?`;
-    params.push(allTags.length);
     sql2 += " ORDER BY e.created_at DESC";
     sql2 += " LIMIT ?";
-    params.push(Math.min(filter.limit || 500, 500));
+    params.push(safeLimit);
     return { sql: sql2, params };
   }
   let indexHint = "";
@@ -4049,11 +4168,11 @@ function buildQuery(filter) {
   }
   sql += " ORDER BY created_at DESC";
   sql += " LIMIT ?";
-  params.push(Math.min(filter.limit || 500, 500));
+  params.push(safeLimit);
   return { sql, params };
 }
 __name(buildQuery, "buildQuery");
-async function queryDatabaseChunked(filter, bookmark, env) {
+async function queryDatabaseChunked(filter, bookmark, env, maxEvents = GLOBAL_MAX_EVENTS) {
   const session = env.RELAY_DATABASE.withSession(bookmark);
   const allRows = /* @__PURE__ */ new Map();
   const baseFilter = { ...filter };
@@ -4081,9 +4200,23 @@ async function queryDatabaseChunked(filter, bookmark, env) {
       deleteTagFilter(baseFilter, key.substring(1));
     }
   }
+  const executeChunkQuery = /* @__PURE__ */ __name(async (chunkFilter) => {
+    const remaining = maxEvents - allRows.size;
+    if (remaining <= 0) return;
+    const query = buildQuery(chunkFilter, remaining);
+    const result = await session.prepare(query.sql).bind(...query.params).all();
+    if (!result.success) {
+      throw new Error(`D1 chunk query failed: ${result.error || "unknown error"}`);
+    }
+    for (const row of result.results ?? []) {
+      if (allRows.size >= maxEvents) break;
+      allRows.set(row.id, row);
+    }
+  }, "executeChunkQuery");
   const processStringChunks = /* @__PURE__ */ __name(async (filterType, values) => {
     const chunks = chunkArray(values, CHUNK_SIZE);
     for (const chunk of chunks) {
+      if (allRows.size >= maxEvents) break;
       const chunkFilter = { ...baseFilter };
       if (filterType === "ids") {
         chunkFilter.ids = chunk;
@@ -4092,43 +4225,29 @@ async function queryDatabaseChunked(filter, bookmark, env) {
       } else if (filterType.startsWith("#")) {
         setTagFilter(chunkFilter, filterType.substring(1), chunk);
       }
-      const query = buildQuery(chunkFilter);
-      try {
-        const result = await session.prepare(query.sql).bind(...query.params).all();
-        for (const row of result.results) {
-          allRows.set(row.id, row);
-        }
-      } catch (error) {
-        console.error(`Error in chunk query: ${error}`);
-      }
+      await executeChunkQuery(chunkFilter);
     }
   }, "processStringChunks");
   const processNumberChunks = /* @__PURE__ */ __name(async (values) => {
     const chunks = chunkArray(values, CHUNK_SIZE);
     for (const chunk of chunks) {
+      if (allRows.size >= maxEvents) break;
       const chunkFilter = { ...baseFilter };
       chunkFilter.kinds = chunk;
-      const query = buildQuery(chunkFilter);
-      try {
-        const result = await session.prepare(query.sql).bind(...query.params).all();
-        for (const row of result.results) {
-          allRows.set(row.id, row);
-        }
-      } catch (error) {
-        console.error(`Error in chunk query: ${error}`);
-      }
+      await executeChunkQuery(chunkFilter);
     }
   }, "processNumberChunks");
-  if (needsChunking.ids && filter.ids) {
+  if (needsChunking.ids && filter.ids && allRows.size < maxEvents) {
     await processStringChunks("ids", filter.ids);
   }
-  if (needsChunking.authors && filter.authors) {
+  if (needsChunking.authors && filter.authors && allRows.size < maxEvents) {
     await processStringChunks("authors", filter.authors);
   }
-  if (needsChunking.kinds && filter.kinds) {
+  if (needsChunking.kinds && filter.kinds && allRows.size < maxEvents) {
     await processNumberChunks(filter.kinds);
   }
   for (const [tagKey] of Object.entries(needsChunking.tags)) {
+    if (allRows.size >= maxEvents) break;
     const tagName = tagKey.substring(1);
     const tagValues = getTagFilter(filter, tagName);
     if (tagValues) {
@@ -4136,15 +4255,7 @@ async function queryDatabaseChunked(filter, bookmark, env) {
     }
   }
   if (!needsChunking.ids && !needsChunking.authors && !needsChunking.kinds && Object.keys(needsChunking.tags).length === 0) {
-    const query = buildQuery(filter);
-    try {
-      const result = await session.prepare(query.sql).bind(...query.params).all();
-      for (const row of result.results) {
-        allRows.set(row.id, row);
-      }
-    } catch (error) {
-      console.error(`Error in query: ${error}`);
-    }
+    await executeChunkQuery(filter);
   }
   const events = Array.from(allRows.values()).map((row) => ({
     id: row.id,
@@ -4160,118 +4271,94 @@ async function queryDatabaseChunked(filter, bookmark, env) {
 }
 __name(queryDatabaseChunked, "queryDatabaseChunked");
 async function queryEvents(filters, bookmark, env) {
-  try {
-    console.log(`Processing query with ${filters.length} filters and bookmark: ${bookmark}`);
-    const session = env.RELAY_DATABASE.withSession(bookmark);
-    const eventSet = /* @__PURE__ */ new Map();
-    const chunkedFilters = [];
-    const batchableFilters = [];
-    for (const filter of filters) {
-      const complexity = calculateQueryComplexity(filter);
-      if (complexity > MAX_QUERY_COMPLEXITY) {
-        console.warn(`Query too complex (complexity: ${complexity}), skipping filter`);
+  if (!Array.isArray(filters) || filters.length === 0) {
+    throw new Error("At least one filter is required");
+  }
+  if (filters.length > MAX_FILTERS_PER_REQ2) {
+    throw new Error(`Too many filters in query (max ${MAX_FILTERS_PER_REQ2})`);
+  }
+  console.log(`Processing query with ${filters.length} filters and bookmark: ${bookmark}`);
+  const session = env.RELAY_DATABASE.withSession(bookmark);
+  const eventSet = /* @__PURE__ */ new Map();
+  const chunkedFilters = [];
+  const sequentialFilters = [];
+  let totalComplexity = 0;
+  for (const filter of filters) {
+    normalizeFilterLimit(filter.limit);
+    const complexity = calculateQueryComplexity(filter);
+    if (complexity > MAX_QUERY_COMPLEXITY) {
+      throw new Error(`Query filter too complex (complexity: ${complexity})`);
+    }
+    totalComplexity += complexity;
+    if (totalComplexity > MAX_QUERY_COMPLEXITY) {
+      throw new Error(`Aggregate query complexity exceeds limit (${totalComplexity})`);
+    }
+    const needsChunking = filter.ids && filter.ids.length > CHUNK_SIZE || filter.authors && filter.authors.length > CHUNK_SIZE || filter.kinds && filter.kinds.length > CHUNK_SIZE || getTagFilterEntries(filter).some(([, values]) => values.length > CHUNK_SIZE);
+    if (needsChunking) {
+      chunkedFilters.push(filter);
+    } else {
+      sequentialFilters.push(filter);
+    }
+  }
+  for (const filter of chunkedFilters) {
+    const remaining = GLOBAL_MAX_EVENTS - eventSet.size;
+    if (remaining <= 0) {
+      console.warn(`Global event limit reached (${GLOBAL_MAX_EVENTS}), stopping query`);
+      break;
+    }
+    console.log(`Filter has arrays >${CHUNK_SIZE} items, using chunked query...`);
+    const chunkedResult = await queryDatabaseChunked(filter, bookmark, env, remaining);
+    for (const event of chunkedResult.events) {
+      if (eventSet.size >= GLOBAL_MAX_EVENTS) break;
+      eventSet.set(event.id, event);
+    }
+  }
+  for (const filter of sequentialFilters) {
+    const remaining = GLOBAL_MAX_EVENTS - eventSet.size;
+    if (remaining <= 0) {
+      console.warn(`Global event limit reached (${GLOBAL_MAX_EVENTS}), stopping query`);
+      break;
+    }
+    const hasTagFilters = getTagFilterEntries(filter).length > 0;
+    if (hasTagFilters) {
+      const countQuery = buildCountQuery(filter);
+      const countResult = await session.prepare(countQuery.sql).bind(...countQuery.params).first();
+      const estimatedRows = countResult?.count || 0;
+      if (estimatedRows > 1e4) {
+        console.warn(
+          `Query precheck: estimated ${estimatedRows} rows, skipping filter to prevent timeout`
+        );
         continue;
       }
-      const needsChunking = filter.ids && filter.ids.length > CHUNK_SIZE || filter.authors && filter.authors.length > CHUNK_SIZE || filter.kinds && filter.kinds.length > CHUNK_SIZE || getTagFilterEntries(filter).some(([, values]) => values.length > CHUNK_SIZE);
-      if (needsChunking) {
-        chunkedFilters.push(filter);
-      } else {
-        batchableFilters.push(filter);
-      }
     }
-    let totalEventsRead = 0;
-    for (const filter of chunkedFilters) {
-      if (totalEventsRead >= GLOBAL_MAX_EVENTS) {
-        console.warn(`Global event limit reached (${GLOBAL_MAX_EVENTS}), stopping query`);
-        break;
-      }
-      console.log(`Filter has arrays >${CHUNK_SIZE} items, using chunked query...`);
-      const chunkedResult = await queryDatabaseChunked(filter, bookmark, env);
-      for (const event of chunkedResult.events) {
-        if (totalEventsRead >= GLOBAL_MAX_EVENTS) break;
-        eventSet.set(event.id, event);
-        totalEventsRead++;
-      }
+    const query = buildQuery(filter, remaining);
+    const result = await session.prepare(query.sql).bind(...query.params).all();
+    if (!result.success) {
+      throw new Error(`D1 query failed: ${result.error || "unknown error"}`);
     }
-    if (batchableFilters.length > 0 && totalEventsRead < GLOBAL_MAX_EVENTS) {
-      const validFilters = [];
-      for (const filter of batchableFilters) {
-        const hasTagFilters = getTagFilterEntries(filter).length > 0;
-        if (hasTagFilters) {
-          const countQuery = buildCountQuery(filter);
-          const countResult = await session.prepare(countQuery.sql).bind(...countQuery.params).first();
-          const estimatedRows = countResult?.count || 0;
-          if (estimatedRows > 1e4) {
-            console.warn(
-              `Query precheck: estimated ${estimatedRows} rows, skipping filter to prevent timeout`
-            );
-            continue;
-          } else {
-            console.log(`Query precheck: estimated ${estimatedRows} rows, proceeding`);
-          }
-        }
-        validFilters.push(filter);
-      }
-      if (validFilters.length === 0) {
-        console.warn("All filters were too expensive after COUNT precheck");
-      } else {
-        const queries = validFilters.map((filter) => {
-          const query = buildQuery(filter);
-          return session.prepare(query.sql).bind(...query.params);
-        });
-        try {
-          const results = await session.batch(queries);
-          const allRows = [];
-          for (let i = 0; i < results.length; i++) {
-            const result = results[i];
-            if (i === 0 && result.meta) {
-              console.log({
-                servedByRegion: result.meta.served_by_region ?? "",
-                servedByPrimary: result.meta.served_by_primary ?? false,
-                batchSize: results.length
-              });
-            }
-            if (result.success && result.results) {
-              for (const row of result.results) {
-                if (totalEventsRead >= GLOBAL_MAX_EVENTS) break;
-                allRows.push(row);
-                totalEventsRead++;
-              }
-            } else if (!result.success) {
-              console.error(`Batch query ${i} failed:`, result.error);
-            }
-          }
-          for (const row of allRows) {
-            const event = {
-              id: row.id,
-              pubkey: row.pubkey,
-              created_at: row.created_at,
-              kind: row.kind,
-              tags: JSON.parse(row.tags),
-              content: row.content,
-              sig: row.sig
-            };
-            eventSet.set(event.id, event);
-          }
-        } catch (error) {
-          console.error(`Batch query execution error: ${getErrorMessage(error)}`);
-          throw error;
-        }
-      }
+    for (const row of result.results ?? []) {
+      if (eventSet.size >= GLOBAL_MAX_EVENTS) break;
+      const event = {
+        id: row.id,
+        pubkey: row.pubkey,
+        created_at: row.created_at,
+        kind: row.kind,
+        tags: JSON.parse(row.tags),
+        content: row.content,
+        sig: row.sig
+      };
+      eventSet.set(event.id, event);
     }
-    const events = Array.from(eventSet.values()).sort((a, b) => {
-      if (b.created_at !== a.created_at) {
-        return b.created_at - a.created_at;
-      }
-      return a.id.localeCompare(b.id);
-    });
-    const newBookmark = session.getBookmark();
-    console.log(`Found ${events.length} events. New bookmark: ${newBookmark}`);
-    return { events, bookmark: newBookmark };
-  } catch (error) {
-    console.error(`Error querying events: ${getErrorMessage(error)}`);
-    return { events: [], bookmark: null };
   }
+  const events = Array.from(eventSet.values()).sort((a, b) => {
+    if (b.created_at !== a.created_at) {
+      return b.created_at - a.created_at;
+    }
+    return a.id.localeCompare(b.id);
+  });
+  const newBookmark = session.getBookmark();
+  console.log(`Found ${events.length} events. New bookmark: ${newBookmark}`);
+  return { events, bookmark: newBookmark };
 }
 __name(queryEvents, "queryEvents");
 function handleRelayInfoRequest(request) {
@@ -5208,10 +5295,17 @@ var relay_worker_default = {
 // src/durable-object.ts
 var MAX_PROCESSED_EVENTS = 1e4;
 var PROCESSED_EVENTS_TTL = 5 * 60 * 1e3;
+var MAX_AUTH_CONTENT_BYTES = 1024;
+var MAX_AUTH_EVENT_TAGS = 16;
+var ORPHAN_CLEANUP_PAGE_SIZE = 128;
+var TEXT_ENCODER2 = new TextEncoder();
 var _RelayWebSocket = class _RelayWebSocket {
-  constructor(state, env) {
+  constructor(state, env, policyOverrides = {}) {
+    this.sessionQueues = /* @__PURE__ */ new Map();
+    this.subscriptionByteSizes = /* @__PURE__ */ new Map();
+    this.aggregateSubscriptionBytes = 0;
     this.processedEvents = /* @__PURE__ */ new Map();
-    // eventId -> timestamp
+    // eventId -> timestamp (FIFO order)
     this.principalQuotas = new PrincipalQuotaRegistry(
       PUBKEY_RATE_LIMIT,
       REQ_RATE_LIMIT,
@@ -5219,15 +5313,18 @@ var _RelayWebSocket = class _RelayWebSocket {
     );
     // Query cache for REQ messages
     this.queryCache = /* @__PURE__ */ new Map();
+    this.queryCacheBytes = 0;
+    this.cacheWriteEpoch = 0;
     this.QUERY_CACHE_TTL = 6e4;
     this.MAX_CACHE_SIZE = 100;
-    // Query cache index for efficient invalidation (kind:X, author:Y, etc.)
+    // Query cache index (indexKey -> Set<cacheKey>) and reverse index (cacheKey -> Set<indexKey>)
     this.queryCacheIndex = /* @__PURE__ */ new Map();
-    // Active queries for deduplication (prevent duplicate work)
+    this.queryCacheReverseIndex = /* @__PURE__ */ new Map();
+    // Active queries for deduplication (keyed by `${writeEpoch}:${cacheKey}`)
     this.activeQueries = /* @__PURE__ */ new Map();
-    // Payment status cache
+    // Payment status cache (short TTL, bypassed on AUTH and invalidated on revocation)
     this.paymentCache = /* @__PURE__ */ new Map();
-    this.PAYMENT_CACHE_TTL = 6e4;
+    this.PAYMENT_CACHE_TTL = 15e3;
     // Alarm and cleanup configuration
     this.IDLE_TIMEOUT = 5 * 60 * 1e3;
     // 5 minutes
@@ -5235,15 +5332,117 @@ var _RelayWebSocket = class _RelayWebSocket {
     this.state = state;
     this.sessions = /* @__PURE__ */ new Map();
     this.env = env;
+    this.policy = policyOverrides;
     this.doId = crypto.randomUUID();
     this.region = "unknown";
     this.doName = "unknown";
     this.processedEvents = /* @__PURE__ */ new Map();
     this.queryCache = /* @__PURE__ */ new Map();
     this.queryCacheIndex = /* @__PURE__ */ new Map();
+    this.queryCacheReverseIndex = /* @__PURE__ */ new Map();
     this.activeQueries = /* @__PURE__ */ new Map();
     this.paymentCache = /* @__PURE__ */ new Map();
     this.lastActivityTime = Date.now();
+  }
+  get payToRelayEnabled() {
+    return this.policy.payToRelayEnabled ?? PAY_TO_RELAY_ENABLED;
+  }
+  get nip05Enabled() {
+    return this.policy.checkValidNip05 ?? checkValidNip05;
+  }
+  checkPubkeyAllowed(pubkey) {
+    return this.policy.isPubkeyAllowedFn ? this.policy.isPubkeyAllowedFn(pubkey) : isPubkeyAllowed(pubkey);
+  }
+  async checkNip05Valid(pubkey) {
+    return this.policy.validateNip05Fn ? this.policy.validateNip05Fn(pubkey, this.env) : validateNIP05FromKind0(pubkey, this.env);
+  }
+  async verifySignature(event) {
+    return this.policy.verifySignatureFn ? this.policy.verifySignatureFn(event) : verifyEventSignature(event);
+  }
+  async runQueryEvents(filters, bookmark) {
+    return this.policy.queryEventsFn ? this.policy.queryEventsFn(filters, bookmark, this.env) : queryEvents(filters, bookmark, this.env);
+  }
+  async runProcessEvent(event, accountPrincipal) {
+    if (this.policy.processEventFn) {
+      return this.policy.processEventFn(event, this.env, accountPrincipal);
+    }
+    return processEvent(event, this.env, accountPrincipal, {
+      checkNip05: this.nip05Enabled,
+      validateNip05Fn: this.policy.validateNip05Fn
+    });
+  }
+  // Serialize per-session mutations so CLOSE / webSocketClose cannot interleave across awaits
+  enqueueSessionOp(sessionId, op) {
+    const previous = this.sessionQueues.get(sessionId) ?? Promise.resolve();
+    const next = previous.catch(() => {
+    }).then(op);
+    const tracked = next.finally(() => {
+      if (this.sessionQueues.get(sessionId) === tracked) {
+        this.sessionQueues.delete(sessionId);
+      }
+    });
+    this.sessionQueues.set(sessionId, tracked);
+    return tracked;
+  }
+  // O(1) bounded FIFO insertion into processedEvents
+  markEventProcessed(eventId) {
+    if (this.processedEvents.has(eventId)) {
+      this.processedEvents.delete(eventId);
+    }
+    this.processedEvents.set(eventId, Date.now());
+    while (this.processedEvents.size > MAX_PROCESSED_EVENTS) {
+      const oldestKey = this.processedEvents.keys().next().value;
+      if (oldestKey === void 0) break;
+      this.processedEvents.delete(oldestKey);
+    }
+  }
+  subscriptionByteKey(sessionId, subscriptionId) {
+    return `${sessionId}\0${subscriptionId}`;
+  }
+  setSubscriptionByteSize(sessionId, subscriptionId, byteSize) {
+    const key = this.subscriptionByteKey(sessionId, subscriptionId);
+    const previous = this.subscriptionByteSizes.get(key) ?? 0;
+    this.aggregateSubscriptionBytes = Math.max(
+      0,
+      this.aggregateSubscriptionBytes - previous + byteSize
+    );
+    this.subscriptionByteSizes.set(key, byteSize);
+  }
+  deleteSubscriptionByteSize(sessionId, subscriptionId) {
+    const key = this.subscriptionByteKey(sessionId, subscriptionId);
+    const previous = this.subscriptionByteSizes.get(key);
+    if (previous !== void 0) {
+      this.aggregateSubscriptionBytes = Math.max(0, this.aggregateSubscriptionBytes - previous);
+      this.subscriptionByteSizes.delete(key);
+    }
+  }
+  releaseSessionByteSizes(sessionId) {
+    const prefix = `${sessionId}\0`;
+    for (const [key, size] of this.subscriptionByteSizes) {
+      if (key.startsWith(prefix)) {
+        this.aggregateSubscriptionBytes = Math.max(0, this.aggregateSubscriptionBytes - size);
+        this.subscriptionByteSizes.delete(key);
+      }
+    }
+  }
+  estimateQueryResultBytes(cacheKey, result) {
+    let bytes = cacheKey.length * 2 + 128;
+    for (const event of result.events) {
+      bytes += 256 + event.content.length * 2;
+      for (const tag of event.tags) {
+        for (const part of tag) {
+          bytes += part.length * 2 + 16;
+        }
+      }
+    }
+    return bytes;
+  }
+  isGlobalCacheable(filters) {
+    for (const filter of filters) {
+      if (!filter.kinds || filter.kinds.length === 0) return false;
+      if (filter.kinds.includes(REDSHIFT_GIFT_WRAP_KIND)) return false;
+    }
+    return true;
   }
   // Alarm handler - called when scheduled alarm fires
   async alarm() {
@@ -5255,52 +5454,152 @@ var _RelayWebSocket = class _RelayWebSocket {
     console.log(`DO ${this.doName} - Active WebSockets: ${activeCount}, Idle time: ${idleTime}ms`);
     if (activeCount === 0) {
       console.log(`Cleaning up DO ${this.doName} - no active connections`);
-      await this.cleanup();
+      const hasMoreOrphans = await this.cleanup();
+      if (hasMoreOrphans) {
+        await this.state.storage.setAlarm(now + MAX_PREAUTH_HANDSHAKE_MS);
+      }
       return;
     }
     let hasPreAuthSockets = false;
-    if (AUTH_REQUIRED) {
-      for (const ws of activeWebSockets) {
-        const attachment = ws.deserializeAttachment();
-        if (!attachment || attachment.authenticatedPubkey) continue;
-        const connectedAt = attachment.connectedAt ?? 0;
-        if (connectedAt > 0 && now - connectedAt >= MAX_PREAUTH_HANDSHAKE_MS) {
-          this.sessions.delete(attachment.sessionId);
-          await this.applyDurableQuota({
-            action: "release-preauth",
-            sessionId: attachment.sessionId
-          });
-          try {
-            ws.close(1008, "Authentication timeout");
-          } catch {
+    let earliestPreAuthDeadline = Number.POSITIVE_INFINITY;
+    for (const ws of activeWebSockets) {
+      const attachment = ws.deserializeAttachment();
+      if (!attachment) continue;
+      if (!attachment.authenticatedPubkey) {
+        if (AUTH_REQUIRED) {
+          const connectedAt = attachment.connectedAt ?? 0;
+          if (connectedAt === 0 || now - connectedAt >= MAX_PREAUTH_HANDSHAKE_MS) {
+            await this.forceCloseSession(ws, attachment, 1008, "Authentication timeout");
+          } else {
+            hasPreAuthSockets = true;
+            const deadline = connectedAt + MAX_PREAUTH_HANDSHAKE_MS;
+            if (deadline < earliestPreAuthDeadline) {
+              earliestPreAuthDeadline = deadline;
+            }
           }
-        } else {
-          hasPreAuthSockets = true;
+        }
+        continue;
+      }
+      const pubkey = attachment.authenticatedPubkey;
+      if (!this.checkPubkeyAllowed(pubkey)) {
+        await this.forceCloseSession(ws, attachment, 1008, "Pubkey not allowed");
+        continue;
+      }
+      if (this.payToRelayEnabled) {
+        const stillPaid = await hasPaidForRelay(pubkey, this.env, true);
+        this.setCachedPaymentStatus(pubkey, stillPaid);
+        if (!stillPaid) {
+          await this.forceCloseSession(ws, attachment, 1008, "Payment required");
+          continue;
         }
       }
+      await this.enqueueSessionOp(attachment.sessionId, async () => {
+        const session = await this.getOrRestoreSession(ws, attachment, false);
+        if (!session || session.closed || !session.authenticatedPubkey) return;
+        const subIds = Array.from(session.subscriptions.keys());
+        const renewal = await this.applyDurableQuotaResponse({
+          action: "renew-session",
+          principal: session.authenticatedPubkey,
+          sessionId: session.id,
+          subscriptionIds: subIds,
+          ...session.clientKey ? { clientKey: session.clientKey } : {}
+        });
+        if (!renewal.allowed) {
+          await this.forceCloseSessionUnlocked(ws, attachment, 1008, "Session quota expired");
+          return;
+        }
+        const validSet = new Set(renewal.validSubscriptionIds ?? []);
+        let subscriptionsChanged = false;
+        for (const subId of subIds) {
+          if (!validSet.has(subId)) {
+            session.subscriptions.delete(subId);
+            this.deleteSubscriptionByteSize(session.id, subId);
+            this.principalQuotas.releaseSubscription(
+              session.authenticatedPubkey,
+              session.id,
+              subId
+            );
+            this.sendClosed(ws, subId, "rate-limited: subscription lease expired");
+            subscriptionsChanged = true;
+          }
+        }
+        if (subscriptionsChanged) {
+          if (session.subscriptions.size === 0) {
+            await this.deleteSubscriptions(session.id);
+          } else {
+            await this.saveSubscriptions(session.id, session.subscriptions);
+          }
+        }
+      });
     }
     this.cleanupProcessedEvents();
-    const alarmDelay = hasPreAuthSockets ? Math.min(this.IDLE_TIMEOUT, MAX_PREAUTH_HANDSHAKE_MS) : this.IDLE_TIMEOUT;
-    const nextAlarm = now + alarmDelay;
+    await this.cleanupOrphanedSubscriptions(1);
+    if (this.state.getWebSockets().length === 0) {
+      const hasMoreOrphans = await this.cleanup();
+      if (hasMoreOrphans) {
+        await this.state.storage.setAlarm(Date.now() + MAX_PREAUTH_HANDSHAKE_MS);
+      }
+      return;
+    }
+    let alarmDelay = this.IDLE_TIMEOUT;
+    if (hasPreAuthSockets) {
+      const remainingPreAuth = Math.max(1e3, earliestPreAuthDeadline - Date.now());
+      alarmDelay = Math.min(this.IDLE_TIMEOUT, MAX_PREAUTH_HANDSHAKE_MS, remainingPreAuth);
+    }
+    const nextAlarm = Date.now() + alarmDelay;
     await this.state.storage.setAlarm(nextAlarm);
     console.log(`Next alarm scheduled for DO ${this.doName} in ${alarmDelay}ms`);
   }
-  // Cleanup method to clear caches and sessions
+  async forceCloseSession(ws, attachment, code, reason) {
+    const existing = this.sessions.get(attachment.sessionId);
+    if (existing) existing.closed = true;
+    await this.enqueueSessionOp(attachment.sessionId, async () => {
+      await this.forceCloseSessionUnlocked(ws, attachment, code, reason);
+    });
+  }
+  async forceCloseSessionUnlocked(ws, attachment, code, reason) {
+    const session = this.sessions.get(attachment.sessionId);
+    if (session) {
+      session.closed = true;
+      for (const subId of session.subscriptions.keys()) {
+        this.sendClosed(ws, subId, reason);
+      }
+    }
+    this.sessions.delete(attachment.sessionId);
+    this.releaseSessionByteSizes(attachment.sessionId);
+    this.principalQuotas.releaseSession(attachment.sessionId);
+    await this.applyDurableQuota({
+      action: attachment.authenticatedPubkey ? "release-session" : "release-preauth",
+      ...attachment.authenticatedPubkey ? { principal: attachment.authenticatedPubkey } : {},
+      sessionId: attachment.sessionId
+    });
+    await this.deleteSubscriptions(attachment.sessionId);
+    try {
+      ws.close(code, reason);
+    } catch {
+    }
+  }
+  // Cleanup method to clear caches and sessions. Returns true if more orphaned keys remain.
   async cleanup() {
     console.log(`Running cleanup for DO ${this.doName}`);
     this.queryCache.clear();
+    this.queryCacheBytes = 0;
     this.queryCacheIndex.clear();
+    this.queryCacheReverseIndex.clear();
     this.activeQueries.clear();
     this.paymentCache.clear();
     this.processedEvents.clear();
     this.sessions.clear();
+    this.subscriptionByteSizes.clear();
+    this.aggregateSubscriptionBytes = 0;
     this.principalQuotas = new PrincipalQuotaRegistry(
       PUBKEY_RATE_LIMIT,
       REQ_RATE_LIMIT,
       MAX_PRINCIPAL_SUBSCRIPTIONS
     );
-    await this.cleanupOrphanedSubscriptions();
+    const hasMoreOrphans = await this.cleanupOrphanedSubscriptions(4);
     console.log(`Cleanup complete for DO ${this.doName}`);
+    return hasMoreOrphans;
   }
   // Clean up processedEvents map to prevent unbounded growth
   cleanupProcessedEvents() {
@@ -5311,21 +5610,17 @@ var _RelayWebSocket = class _RelayWebSocket {
         this.processedEvents.delete(eventId);
       }
     }
-    if (this.processedEvents.size > MAX_PROCESSED_EVENTS) {
-      const entries = Array.from(this.processedEvents.entries()).sort((a, b) => a[1] - b[1]);
-      const toRemove = this.processedEvents.size - MAX_PROCESSED_EVENTS;
-      for (let i = 0; i < toRemove; i++) {
-        this.processedEvents.delete(entries[i][0]);
-      }
-      console.log(
-        `Evicted ${toRemove} oldest processedEvents entries (over ${MAX_PROCESSED_EVENTS} limit)`
-      );
+    while (this.processedEvents.size > MAX_PROCESSED_EVENTS) {
+      const oldestKey = this.processedEvents.keys().next().value;
+      if (oldestKey === void 0) break;
+      this.processedEvents.delete(oldestKey);
     }
   }
-  // Remove orphaned subscription data from storage
-  async cleanupOrphanedSubscriptions() {
+  // Remove orphaned subscription data from storage using bounded pagination.
+  // Returns true if additional pages may still remain.
+  async cleanupOrphanedSubscriptions(maxPages = 4) {
     try {
-      const allKeys = await this.state.storage.list();
+      if (typeof this.state.storage.list !== "function") return false;
       const activeWebSockets = this.state.getWebSockets();
       const activeSessionIds = /* @__PURE__ */ new Set();
       for (const ws of activeWebSockets) {
@@ -5334,35 +5629,61 @@ var _RelayWebSocket = class _RelayWebSocket {
           activeSessionIds.add(attachment.sessionId);
         }
       }
-      const keysToDelete = [];
-      for (const [key] of allKeys) {
-        if (key.startsWith("subs:")) {
+      let startAfter;
+      let totalDeleted = 0;
+      let hasMore = false;
+      for (let pageIndex = 0; pageIndex < maxPages; pageIndex++) {
+        const page = await this.state.storage.list({
+          prefix: "subs:",
+          limit: ORPHAN_CLEANUP_PAGE_SIZE,
+          ...startAfter ? { startAfter } : {}
+        });
+        if (page.size === 0) break;
+        let lastKey;
+        const keysToDelete = [];
+        for (const [key] of page) {
+          lastKey = key;
           const sessionId = key.substring(5);
           if (!activeSessionIds.has(sessionId)) {
             keysToDelete.push(key);
           }
         }
+        if (keysToDelete.length > 0) {
+          await this.state.storage.delete(keysToDelete);
+          totalDeleted += keysToDelete.length;
+        }
+        if (page.size < ORPHAN_CLEANUP_PAGE_SIZE || !lastKey) {
+          hasMore = false;
+          break;
+        }
+        startAfter = lastKey;
+        hasMore = true;
       }
-      if (keysToDelete.length > 0) {
-        await this.state.storage.delete(keysToDelete);
-        console.log(`Cleaned up ${keysToDelete.length} orphaned subscription entries`);
+      if (totalDeleted > 0) {
+        console.log(`Cleaned up ${totalDeleted} orphaned subscription entries`);
       }
+      return hasMore;
     } catch (error) {
       console.error("Error cleaning up orphaned subscriptions:", error);
+      return false;
     }
   }
-  // Schedule alarm if one doesn't exist
-  async scheduleAlarmIfNeeded() {
+  // Schedule or pull alarm forward so pre-auth deadlines are enforced within lease TTL
+  async scheduleAlarmIfNeeded(maxDelayMs = this.IDLE_TIMEOUT) {
     const existingAlarm = await this.state.storage.getAlarm();
-    if (existingAlarm === null) {
-      const alarmTime = Date.now() + this.IDLE_TIMEOUT;
-      await this.state.storage.setAlarm(alarmTime);
-      console.log(`Scheduled first alarm for DO ${this.doName}`);
+    const targetAlarm = Date.now() + maxDelayMs;
+    if (existingAlarm === null || existingAlarm > targetAlarm) {
+      await this.state.storage.setAlarm(targetAlarm);
+      console.log(`Scheduled alarm for DO ${this.doName} in ${maxDelayMs}ms`);
     }
   }
   // Storage helper methods for subscriptions
   async saveSubscriptions(sessionId, subscriptions) {
     const key = `subs:${sessionId}`;
+    if (subscriptions.size === 0) {
+      await this.state.storage.delete(key);
+      return;
+    }
     const data = Array.from(subscriptions.entries());
     await this.state.storage.put(key, data);
   }
@@ -5401,7 +5722,7 @@ var _RelayWebSocket = class _RelayWebSocket {
       }
     }
   }
-  async applyDurableQuota(request) {
+  async applyDurableQuotaResponse(request) {
     try {
       const id = this.env.PRINCIPAL_QUOTA.idFromName("global");
       const response = await this.env.PRINCIPAL_QUOTA.get(id).fetch(
@@ -5410,48 +5731,74 @@ var _RelayWebSocket = class _RelayWebSocket {
           body: JSON.stringify(request)
         })
       );
-      if (!response.ok) return false;
+      if (!response.ok) return { allowed: false };
       const result = await response.json();
-      return result.allowed === true;
+      return {
+        allowed: result.allowed === true,
+        ...Array.isArray(result.validSubscriptionIds) ? {
+          validSubscriptionIds: result.validSubscriptionIds.filter(
+            (id2) => typeof id2 === "string"
+          )
+        } : {}
+      };
     } catch (error) {
       console.error("Durable quota coordinator failed:", error);
-      return false;
+      return { allowed: false };
     }
+  }
+  async applyDurableQuota(request) {
+    const response = await this.applyDurableQuotaResponse(request);
+    return response.allowed;
   }
   // Helper to generate global cache key
   async generateGlobalCacheKey(filters, bookmark) {
     const cacheData = JSON.stringify({ filters, bookmark });
-    const buffer = new TextEncoder().encode(cacheData);
+    const buffer = TEXT_ENCODER2.encode(cacheData);
     const hashBuffer = await crypto.subtle.digest("SHA-256", buffer);
     const hashArray = Array.from(new Uint8Array(hashBuffer));
     const hashHex = hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
     return `https://nosflare-query-cache/${hashHex}`;
   }
-  // Query cache methods with deduplication and global caching
+  deleteQueryCacheEntry(cacheKey) {
+    const existing = this.queryCache.get(cacheKey);
+    if (existing) {
+      this.queryCacheBytes = Math.max(0, this.queryCacheBytes - existing.byteSize);
+      this.queryCache.delete(cacheKey);
+    }
+    this.removeFromCacheIndex(cacheKey);
+  }
+  putQueryCache(cacheKey, filters, result) {
+    const byteSize = this.estimateQueryResultBytes(cacheKey, result);
+    if (byteSize > MAX_QUERY_CACHE_ENTRY_BYTES) {
+      return;
+    }
+    if (this.queryCache.has(cacheKey)) {
+      this.deleteQueryCacheEntry(cacheKey);
+    }
+    const now = Date.now();
+    this.queryCache.set(cacheKey, {
+      result,
+      timestamp: now,
+      accessCount: 1,
+      lastAccessed: now,
+      byteSize
+    });
+    this.queryCacheBytes += byteSize;
+    this.addToCacheIndex(cacheKey, filters);
+    if (this.queryCache.size > this.MAX_CACHE_SIZE || this.queryCacheBytes > MAX_QUERY_CACHE_BYTES) {
+      this.cleanupQueryCache();
+    }
+  }
+  // Query cache methods with write-epoch deduplication and memory-bounded local cache
   async getCachedOrQuery(filters, bookmark) {
     const cacheKey = JSON.stringify({ filters, bookmark });
-    if (this.activeQueries.has(cacheKey)) {
+    const startEpoch = this.cacheWriteEpoch;
+    const activeKey = `${startEpoch}:${cacheKey}`;
+    const globalCacheable = this.isGlobalCacheable(filters);
+    const inFlight = this.activeQueries.get(activeKey);
+    if (inFlight) {
       console.log("Returning in-flight query result (deduplication)");
-      return await this.activeQueries.get(cacheKey);
-    }
-    try {
-      const globalCache = caches.default;
-      const globalCacheKey = await this.generateGlobalCacheKey(filters, bookmark);
-      const globalCached = await globalCache.match(globalCacheKey);
-      if (globalCached) {
-        console.log("Returning globally cached query result");
-        const result = await globalCached.json();
-        this.queryCache.set(cacheKey, {
-          result,
-          timestamp: Date.now(),
-          accessCount: 1,
-          lastAccessed: Date.now()
-        });
-        this.addToCacheIndex(cacheKey, filters);
-        return result;
-      }
-    } catch (error) {
-      console.error("Error checking global cache:", error);
+      return await inFlight;
     }
     const cached = this.queryCache.get(cacheKey);
     if (cached && Date.now() - cached.timestamp < this.QUERY_CACHE_TTL) {
@@ -5460,49 +5807,61 @@ var _RelayWebSocket = class _RelayWebSocket {
       cached.lastAccessed = Date.now();
       return cached.result;
     }
-    const queryPromise = queryEvents(filters, bookmark, this.env);
-    this.activeQueries.set(cacheKey, queryPromise);
-    try {
-      const result = await queryPromise;
-      this.queryCache.set(cacheKey, {
-        result,
-        timestamp: Date.now(),
-        accessCount: 1,
-        lastAccessed: Date.now()
-      });
-      this.addToCacheIndex(cacheKey, filters);
-      if (this.queryCache.size > this.MAX_CACHE_SIZE) {
-        this.cleanupQueryCache();
-      }
+    if (cached) {
+      this.deleteQueryCacheEntry(cacheKey);
+    }
+    if (globalCacheable && typeof caches !== "undefined") {
       try {
         const globalCache = caches.default;
         const globalCacheKey = await this.generateGlobalCacheKey(filters, bookmark);
-        const response = new Response(JSON.stringify(result), {
-          headers: {
-            "Content-Type": "application/json",
-            "Cache-Control": "public, max-age=300"
-            // 5 minute TTL
+        const globalCached = await globalCache.match(globalCacheKey);
+        if (globalCached) {
+          console.log("Returning globally cached query result");
+          const result = await globalCached.json();
+          if (this.cacheWriteEpoch === startEpoch) {
+            this.putQueryCache(cacheKey, filters, result);
           }
-        });
-        await globalCache.put(globalCacheKey, response);
-        console.log("Stored query result in global cache");
+          return result;
+        }
       } catch (error) {
-        console.error("Error storing in global cache:", error);
+        console.error("Error checking global cache:", error);
+      }
+    }
+    const queryPromise = this.runQueryEvents(filters, bookmark);
+    this.activeQueries.set(activeKey, queryPromise);
+    try {
+      const result = await queryPromise;
+      if (this.cacheWriteEpoch === startEpoch) {
+        this.putQueryCache(cacheKey, filters, result);
+        if (globalCacheable && typeof caches !== "undefined") {
+          try {
+            const globalCache = caches.default;
+            const globalCacheKey = await this.generateGlobalCacheKey(filters, bookmark);
+            const response = new Response(JSON.stringify(result), {
+              headers: {
+                "Content-Type": "application/json",
+                "Cache-Control": "public, max-age=300"
+              }
+            });
+            await globalCache.put(globalCacheKey, response);
+          } catch (error) {
+            console.error("Error storing in global cache:", error);
+          }
+        }
       }
       return result;
     } finally {
-      this.activeQueries.delete(cacheKey);
+      this.activeQueries.delete(activeKey);
     }
   }
   cleanupQueryCache() {
     const now = Date.now();
     for (const [key, entry] of this.queryCache.entries()) {
       if (now - entry.timestamp > this.QUERY_CACHE_TTL) {
-        this.queryCache.delete(key);
-        this.removeFromCacheIndex(key);
+        this.deleteQueryCacheEntry(key);
       }
     }
-    if (this.queryCache.size > this.MAX_CACHE_SIZE) {
+    if (this.queryCache.size > this.MAX_CACHE_SIZE || this.queryCacheBytes > MAX_QUERY_CACHE_BYTES) {
       const entries = Array.from(this.queryCache.entries());
       const scoredEntries = entries.map(([key, entry]) => {
         const recencyScore = (now - entry.lastAccessed) / 1e3;
@@ -5511,90 +5870,203 @@ var _RelayWebSocket = class _RelayWebSocket {
         return { key, score: evictionScore };
       });
       scoredEntries.sort((a, b) => a.score - b.score);
-      const toRemove = Math.floor(this.MAX_CACHE_SIZE * 0.2);
-      for (let i = 0; i < toRemove; i++) {
-        const key = scoredEntries[i].key;
-        this.queryCache.delete(key);
-        this.removeFromCacheIndex(key);
+      const minToRemove = this.queryCache.size > this.MAX_CACHE_SIZE ? Math.max(1, Math.floor(this.MAX_CACHE_SIZE * 0.2)) : 0;
+      let removed = 0;
+      for (const item of scoredEntries) {
+        if (removed >= minToRemove && this.queryCache.size <= this.MAX_CACHE_SIZE && this.queryCacheBytes <= MAX_QUERY_CACHE_BYTES) {
+          break;
+        }
+        this.deleteQueryCacheEntry(item.key);
+        removed++;
       }
-      console.log(`Evicted ${toRemove} low-scoring cache entries (LFU)`);
+      if (removed > 0) {
+        console.log(`Evicted ${removed} cache entries (LFU/memory cap)`);
+      }
     }
   }
-  // Add cache entry to index for efficient invalidation
+  // Add cache entry to index with reverse index and total index entry cap
   addToCacheIndex(cacheKey, filters) {
+    let reverseSet = this.queryCacheReverseIndex.get(cacheKey);
+    if (!reverseSet) {
+      reverseSet = /* @__PURE__ */ new Set();
+      this.queryCacheReverseIndex.set(cacheKey, reverseSet);
+    }
+    const addKey = /* @__PURE__ */ __name((indexKey) => {
+      let set = this.queryCacheIndex.get(indexKey);
+      if (!set) {
+        if (this.queryCacheIndex.size >= MAX_QUERY_CACHE_INDEX_ENTRIES) {
+          return;
+        }
+        set = /* @__PURE__ */ new Set();
+        this.queryCacheIndex.set(indexKey, set);
+      }
+      set.add(cacheKey);
+      reverseSet.add(indexKey);
+    }, "addKey");
     for (const filter of filters) {
       if (filter.kinds) {
         for (const kind of filter.kinds) {
-          const indexKey = `kind:${kind}`;
-          if (!this.queryCacheIndex.has(indexKey)) {
-            this.queryCacheIndex.set(indexKey, /* @__PURE__ */ new Set());
-          }
-          this.queryCacheIndex.get(indexKey).add(cacheKey);
+          addKey(`kind:${kind}`);
         }
       }
       if (filter.authors) {
         for (const author of filter.authors) {
-          const indexKey = `author:${author}`;
-          if (!this.queryCacheIndex.has(indexKey)) {
-            this.queryCacheIndex.set(indexKey, /* @__PURE__ */ new Set());
-          }
-          this.queryCacheIndex.get(indexKey).add(cacheKey);
+          addKey(`author:${author}`);
         }
       }
       for (const [key, values] of getTagFilterEntries(filter)) {
         const tagName = key.substring(1);
         for (const value of values) {
-          const indexKey = `tag:${tagName}:${value}`;
-          if (!this.queryCacheIndex.has(indexKey)) {
-            this.queryCacheIndex.set(indexKey, /* @__PURE__ */ new Set());
-          }
-          this.queryCacheIndex.get(indexKey).add(cacheKey);
+          addKey(`tag:${tagName}:${value}`);
         }
       }
     }
   }
-  // Remove cache entry from index
+  // O(k) removal using reverse index
   removeFromCacheIndex(cacheKey) {
-    for (const [indexKey, cacheKeys] of this.queryCacheIndex.entries()) {
-      cacheKeys.delete(cacheKey);
-      if (cacheKeys.size === 0) {
-        this.queryCacheIndex.delete(indexKey);
+    const indexKeys = this.queryCacheReverseIndex.get(cacheKey);
+    if (!indexKeys) return;
+    for (const indexKey of indexKeys) {
+      const cacheKeys = this.queryCacheIndex.get(indexKey);
+      if (cacheKeys) {
+        cacheKeys.delete(cacheKey);
+        if (cacheKeys.size === 0) {
+          this.queryCacheIndex.delete(indexKey);
+        }
       }
     }
+    this.queryCacheReverseIndex.delete(cacheKey);
   }
   invalidateRelevantCaches(event) {
+    this.cacheWriteEpoch++;
     const keysToInvalidate = /* @__PURE__ */ new Set();
     const kindKey = `kind:${event.kind}`;
-    if (this.queryCacheIndex.has(kindKey)) {
-      for (const cacheKey of this.queryCacheIndex.get(kindKey)) {
+    const kindSet = this.queryCacheIndex.get(kindKey);
+    if (kindSet) {
+      for (const cacheKey of kindSet) {
         keysToInvalidate.add(cacheKey);
       }
     }
     const authorKey = `author:${event.pubkey}`;
-    if (this.queryCacheIndex.has(authorKey)) {
-      for (const cacheKey of this.queryCacheIndex.get(authorKey)) {
+    const authorSet = this.queryCacheIndex.get(authorKey);
+    if (authorSet) {
+      for (const cacheKey of authorSet) {
         keysToInvalidate.add(cacheKey);
       }
     }
     for (const tag of event.tags) {
       if (tag.length >= 2) {
         const tagKey = `tag:${tag[0]}:${tag[1]}`;
-        if (this.queryCacheIndex.has(tagKey)) {
-          for (const cacheKey of this.queryCacheIndex.get(tagKey)) {
+        const tagSet = this.queryCacheIndex.get(tagKey);
+        if (tagSet) {
+          for (const cacheKey of tagSet) {
             keysToInvalidate.add(cacheKey);
           }
         }
       }
     }
     for (const key of keysToInvalidate) {
-      this.queryCache.delete(key);
-      this.removeFromCacheIndex(key);
+      this.deleteQueryCacheEntry(key);
     }
     if (keysToInvalidate.size > 0) {
       console.log(
         `Invalidated ${keysToInvalidate.size} local cache entries for event ${event.id} (kind:${event.kind}, author:${event.pubkey.substring(0, 8)}...)`
       );
     }
+  }
+  // Restore session after hibernation while verifying local & durable subscription quotas
+  async getOrRestoreSession(ws, attachment, sendAuthChallenge = true) {
+    let session = this.sessions.get(attachment.sessionId);
+    if (session) return session;
+    if (attachment.doName && this.doName === "unknown") {
+      this.doName = attachment.doName;
+    }
+    const loadedSubscriptions = await this.loadSubscriptions(attachment.sessionId);
+    const validSubscriptions = /* @__PURE__ */ new Map();
+    session = {
+      id: attachment.sessionId,
+      webSocket: ws,
+      subscriptions: validSubscriptions,
+      pubkeyRateLimiter: new RateLimiter(PUBKEY_RATE_LIMIT.rate, PUBKEY_RATE_LIMIT.capacity),
+      reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
+      preAuthRateLimiter: new RateLimiter(PREAUTH_RATE_LIMIT.rate, PREAUTH_RATE_LIMIT.capacity),
+      bookmark: attachment.bookmark,
+      host: attachment.host,
+      relayUrl: attachment.relayUrl,
+      connectedAt: attachment.connectedAt ?? Date.now(),
+      clientKey: attachment.clientKey,
+      authFailures: 0,
+      challenge: AUTH_REQUIRED && !attachment.authenticatedPubkey ? this.generateAuthChallenge() : void 0,
+      authenticatedPubkey: attachment.authenticatedPubkey
+    };
+    this.sessions.set(attachment.sessionId, session);
+    if (attachment.authenticatedPubkey && loadedSubscriptions.size > 0) {
+      const candidateIds = [];
+      const candidateFilters = /* @__PURE__ */ new Map();
+      let dirty = false;
+      for (const [subId, filters] of loadedSubscriptions) {
+        const sanitized = sanitizeReadFilters(filters, attachment.authenticatedPubkey);
+        if (!sanitized.allowed) {
+          this.sendClosed(ws, subId, `blocked: ${sanitized.reason}`);
+          dirty = true;
+          continue;
+        }
+        candidateIds.push(subId);
+        candidateFilters.set(subId, {
+          filters: sanitized.filters,
+          bytes: sanitized.serializedBytes
+        });
+      }
+      let durableValidIds = /* @__PURE__ */ new Set();
+      if (candidateIds.length > 0) {
+        const renewal = await this.applyDurableQuotaResponse({
+          action: "renew-session",
+          principal: attachment.authenticatedPubkey,
+          sessionId: attachment.sessionId,
+          subscriptionIds: candidateIds,
+          ...attachment.clientKey ? { clientKey: attachment.clientKey } : {}
+        });
+        if (renewal.allowed) {
+          durableValidIds = new Set(renewal.validSubscriptionIds ?? []);
+        }
+      }
+      for (const subId of candidateIds) {
+        const entry = candidateFilters.get(subId);
+        const durablyAllowed = durableValidIds.has(subId);
+        const withinMemoryCap = this.aggregateSubscriptionBytes + entry.bytes <= MAX_AGGREGATE_SUBSCRIPTION_BYTES;
+        const locallyReserved = durablyAllowed && withinMemoryCap && this.principalQuotas.reserveSubscription(
+          attachment.authenticatedPubkey,
+          attachment.sessionId,
+          subId
+        );
+        if (locallyReserved) {
+          validSubscriptions.set(subId, entry.filters);
+          this.setSubscriptionByteSize(attachment.sessionId, subId, entry.bytes);
+        } else {
+          if (durablyAllowed) {
+            await this.applyDurableQuota({
+              action: "release-subscription",
+              principal: attachment.authenticatedPubkey,
+              sessionId: attachment.sessionId,
+              subscriptionId: subId
+            });
+          }
+          this.sendClosed(ws, subId, "rate-limited: subscription quota exceeded");
+          dirty = true;
+        }
+      }
+      if (dirty) {
+        if (validSubscriptions.size === 0) {
+          await this.deleteSubscriptions(attachment.sessionId);
+        } else {
+          await this.saveSubscriptions(attachment.sessionId, validSubscriptions);
+        }
+      }
+    }
+    if (sendAuthChallenge && AUTH_REQUIRED && session.challenge) {
+      this.sendAuth(ws, session.challenge);
+    }
+    return session;
   }
   async fetch(request) {
     const url = new URL(request.url);
@@ -5604,6 +6076,9 @@ var _RelayWebSocket = class _RelayWebSocket {
     }
     if (url.pathname === "/do-broadcast") {
       return await this.handleDOBroadcast(request);
+    }
+    if (url.pathname === "/invalidate-payment") {
+      return await this.handlePaymentInvalidation(request);
     }
     const upgradeHeader = request.headers.get("Upgrade");
     if (!upgradeHeader || upgradeHeader !== "websocket") {
@@ -5630,15 +6105,20 @@ var _RelayWebSocket = class _RelayWebSocket {
     }
     const webSocketPair = new WebSocketPair();
     const [client, server] = Object.values(webSocketPair);
+    const connectedAt = Date.now();
     const session = {
       id: sessionId,
       webSocket: server,
       subscriptions: /* @__PURE__ */ new Map(),
       pubkeyRateLimiter: new RateLimiter(PUBKEY_RATE_LIMIT.rate, PUBKEY_RATE_LIMIT.capacity),
       reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
+      preAuthRateLimiter: new RateLimiter(PREAUTH_RATE_LIMIT.rate, PREAUTH_RATE_LIMIT.capacity),
       bookmark: "first-unconstrained",
       host,
       relayUrl,
+      connectedAt,
+      clientKey,
+      authFailures: 0,
       challenge: AUTH_REQUIRED ? this.generateAuthChallenge() : void 0
     };
     this.sessions.set(sessionId, session);
@@ -5648,20 +6128,41 @@ var _RelayWebSocket = class _RelayWebSocket {
       host,
       relayUrl,
       doName: this.doName,
-      connectedAt: Date.now()
+      connectedAt,
+      ...clientKey ? { clientKey } : {}
     };
     server.serializeAttachment(attachment);
     this.state.acceptWebSocket(server);
     if (AUTH_REQUIRED && session.challenge) {
       this.sendAuth(server, session.challenge);
     }
-    this.lastActivityTime = Date.now();
-    await this.scheduleAlarmIfNeeded();
+    this.lastActivityTime = connectedAt;
+    await this.scheduleAlarmIfNeeded(AUTH_REQUIRED ? MAX_PREAUTH_HANDSHAKE_MS : this.IDLE_TIMEOUT);
     console.log(`New WebSocket session: ${sessionId} on DO ${this.doName}`);
     return new Response(null, {
       status: 101,
       webSocket: client
     });
+  }
+  async handlePaymentInvalidation(request) {
+    try {
+      const body = await request.json();
+      if (typeof body.pubkey !== "string" || !body.pubkey) {
+        return new Response(JSON.stringify({ success: false }), { status: 400 });
+      }
+      const pubkey = body.pubkey;
+      this.paymentCache.delete(pubkey);
+      for (const ws of this.state.getWebSockets()) {
+        const attachment = ws.deserializeAttachment();
+        if (attachment?.authenticatedPubkey === pubkey) {
+          await this.forceCloseSession(ws, attachment, 1008, "Payment revoked");
+        }
+      }
+      return new Response(JSON.stringify({ success: true }));
+    } catch (error) {
+      console.error("Error invalidating payment status:", error);
+      return new Response(JSON.stringify({ success: false }), { status: 500 });
+    }
   }
   // WebSocket Hibernation API handler methods
   async webSocketMessage(ws, message) {
@@ -5672,105 +6173,121 @@ var _RelayWebSocket = class _RelayWebSocket {
       ws.close(1011, "Session not found");
       return;
     }
-    let session = this.sessions.get(attachment.sessionId);
-    if (!session) {
-      if (attachment.doName && this.doName === "unknown") {
-        this.doName = attachment.doName;
-      }
-      const subscriptions = await this.loadSubscriptions(attachment.sessionId);
-      session = {
-        id: attachment.sessionId,
-        webSocket: ws,
-        subscriptions,
-        pubkeyRateLimiter: new RateLimiter(PUBKEY_RATE_LIMIT.rate, PUBKEY_RATE_LIMIT.capacity),
-        reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
-        bookmark: attachment.bookmark,
-        host: attachment.host,
-        relayUrl: attachment.relayUrl,
-        // Re-authenticate only sessions that were not already bound.
-        challenge: AUTH_REQUIRED && !attachment.authenticatedPubkey ? this.generateAuthChallenge() : void 0,
-        authenticatedPubkey: attachment.authenticatedPubkey
-      };
-      this.sessions.set(attachment.sessionId, session);
-      if (attachment.authenticatedPubkey) {
-        for (const subscriptionId of subscriptions.keys()) {
-          this.principalQuotas.reserveSubscription(
-            attachment.authenticatedPubkey,
-            attachment.sessionId,
-            subscriptionId
-          );
-        }
-      }
-      if (AUTH_REQUIRED && session.challenge) {
-        this.sendAuth(ws, session.challenge);
-      }
+    if (AUTH_REQUIRED && !attachment.authenticatedPubkey && attachment.connectedAt !== void 0 && Date.now() - attachment.connectedAt >= MAX_PREAUTH_HANDSHAKE_MS) {
+      await this.forceCloseSession(ws, attachment, 1008, "Authentication timeout");
+      return;
     }
-    try {
-      let parsedMessage;
-      const byteLength = typeof message === "string" ? new TextEncoder().encode(message).byteLength : message.byteLength;
-      if (!validateMessageByteLength(byteLength)) {
-        this.sendError(ws, `Message exceeds maximum length of ${MAX_MESSAGE_LENGTH} bytes`);
+    await this.enqueueSessionOp(attachment.sessionId, async () => {
+      const session = await this.getOrRestoreSession(ws, attachment, true);
+      if (!session || session.closed) return;
+      if (AUTH_REQUIRED && !session.authenticatedPubkey && Date.now() - session.connectedAt >= MAX_PREAUTH_HANDSHAKE_MS) {
+        await this.forceCloseSessionUnlocked(ws, attachment, 1008, "Authentication timeout");
         return;
       }
-      if (typeof message === "string") {
-        parsedMessage = JSON.parse(message);
-      } else {
-        const decoder = new TextDecoder();
-        const text = decoder.decode(message);
-        parsedMessage = JSON.parse(text);
+      try {
+        const byteLength = typeof message === "string" ? TEXT_ENCODER2.encode(message).byteLength : message.byteLength;
+        if (!validateMessageByteLength(byteLength)) {
+          this.sendError(ws, `Message exceeds maximum length of ${MAX_MESSAGE_LENGTH} bytes`);
+          return;
+        }
+        if (!session.authenticatedPubkey && !session.preAuthRateLimiter.removeToken()) {
+          this.sendError(ws, "rate-limited: too many pre-auth messages");
+          session.authFailures++;
+          if (session.authFailures >= MAX_AUTH_ATTEMPTS) {
+            await this.forceCloseSessionUnlocked(
+              ws,
+              attachment,
+              1008,
+              "Too many pre-auth messages"
+            );
+          }
+          return;
+        }
+        let parsedMessage;
+        if (typeof message === "string") {
+          parsedMessage = JSON.parse(message);
+        } else {
+          const decoder = new TextDecoder();
+          const text = decoder.decode(message);
+          parsedMessage = JSON.parse(text);
+        }
+        await this.handleMessage(session, parsedMessage);
+        if (session.closed || this.sessions.get(session.id) !== session) {
+          return;
+        }
+        const updatedAttachment = {
+          sessionId: session.id,
+          bookmark: session.bookmark,
+          host: session.host,
+          relayUrl: session.relayUrl,
+          doName: this.doName,
+          connectedAt: session.connectedAt,
+          ...session.clientKey ? { clientKey: session.clientKey } : {},
+          authenticatedPubkey: session.authenticatedPubkey,
+          hasPaid: attachment.hasPaid
+        };
+        ws.serializeAttachment(updatedAttachment);
+      } catch (error) {
+        console.error("Error handling message:", error);
+        if (error instanceof SyntaxError) {
+          this.sendError(ws, "Invalid JSON format");
+        } else {
+          this.sendError(ws, "Failed to process message");
+        }
       }
-      await this.handleMessage(session, parsedMessage);
-      const updatedAttachment = {
-        sessionId: session.id,
-        bookmark: session.bookmark,
-        host: session.host,
-        relayUrl: session.relayUrl,
-        doName: this.doName,
-        connectedAt: attachment.connectedAt,
-        authenticatedPubkey: session.authenticatedPubkey,
-        hasPaid: attachment.hasPaid
-      };
-      ws.serializeAttachment(updatedAttachment);
-    } catch (error) {
-      console.error("Error handling message:", error);
-      if (error instanceof SyntaxError) {
-        this.sendError(ws, "Invalid JSON format");
-      } else {
-        this.sendError(ws, "Failed to process message");
-      }
-    }
+    });
   }
   async webSocketClose(ws, _code, _reason, _wasClean) {
     const attachment = ws.deserializeAttachment();
-    if (attachment) {
+    if (!attachment) return;
+    const existing = this.sessions.get(attachment.sessionId);
+    if (existing) existing.closed = true;
+    await this.enqueueSessionOp(attachment.sessionId, async () => {
       console.log(`WebSocket closed: ${attachment.sessionId} on DO ${this.doName}`);
+      const session = this.sessions.get(attachment.sessionId);
+      const authenticatedPubkey = session?.authenticatedPubkey ?? attachment.authenticatedPubkey;
+      if (session) session.closed = true;
       this.sessions.delete(attachment.sessionId);
+      this.releaseSessionByteSizes(attachment.sessionId);
       this.principalQuotas.releaseSession(attachment.sessionId);
       await this.applyDurableQuota({
-        action: attachment.authenticatedPubkey ? "release-session" : "release-preauth",
-        ...attachment.authenticatedPubkey ? { principal: attachment.authenticatedPubkey } : {},
+        action: authenticatedPubkey ? "release-session" : "release-preauth",
+        ...authenticatedPubkey ? { principal: authenticatedPubkey } : {},
         sessionId: attachment.sessionId
       });
       await this.deleteSubscriptions(attachment.sessionId);
       const activeWebSockets = this.state.getWebSockets();
       if (activeWebSockets.length === 0) {
-        await this.state.storage.deleteAlarm();
-        console.log(`Deleted alarm for DO ${this.doName} - no active connections remaining`);
+        const hasMoreOrphans = await this.cleanupOrphanedSubscriptions(2);
+        if (!hasMoreOrphans) {
+          await this.state.storage.deleteAlarm();
+          console.log(`Deleted alarm for DO ${this.doName} - no active connections remaining`);
+        } else {
+          await this.scheduleAlarmIfNeeded(MAX_PREAUTH_HANDSHAKE_MS);
+        }
       }
-    }
+    });
   }
   async webSocketError(ws, error) {
     const attachment = ws.deserializeAttachment();
-    if (attachment) {
+    if (!attachment) return;
+    const existing = this.sessions.get(attachment.sessionId);
+    if (existing) existing.closed = true;
+    await this.enqueueSessionOp(attachment.sessionId, async () => {
       console.error(`WebSocket error for session ${attachment.sessionId}:`, error);
+      const session = this.sessions.get(attachment.sessionId);
+      const authenticatedPubkey = session?.authenticatedPubkey ?? attachment.authenticatedPubkey;
+      if (session) session.closed = true;
       this.sessions.delete(attachment.sessionId);
+      this.releaseSessionByteSizes(attachment.sessionId);
       this.principalQuotas.releaseSession(attachment.sessionId);
       await this.applyDurableQuota({
-        action: attachment.authenticatedPubkey ? "release-session" : "release-preauth",
-        ...attachment.authenticatedPubkey ? { principal: attachment.authenticatedPubkey } : {},
+        action: authenticatedPubkey ? "release-session" : "release-preauth",
+        ...authenticatedPubkey ? { principal: authenticatedPubkey } : {},
         sessionId: attachment.sessionId
       });
-    }
+      await this.deleteSubscriptions(attachment.sessionId);
+    });
   }
   async handleDOBroadcast(request) {
     try {
@@ -5779,13 +6296,10 @@ var _RelayWebSocket = class _RelayWebSocket {
       if (this.processedEvents.has(event.id)) {
         return new Response(JSON.stringify({ success: true, duplicate: true }));
       }
-      this.processedEvents.set(event.id, Date.now());
+      this.markEventProcessed(event.id);
+      this.invalidateRelevantCaches(event);
       console.log(`DO ${this.doName} received event ${event.id} from ${sourceDoId}`);
       await this.broadcastToLocalSessions(event);
-      const fiveMinutesAgo = Date.now() - 3e5;
-      for (const [eventId, timestamp] of this.processedEvents) {
-        if (timestamp < fiveMinutesAgo) this.processedEvents.delete(eventId);
-      }
       return new Response(JSON.stringify({ success: true }));
     } catch (error) {
       console.error("Error handling DO broadcast:", error);
@@ -5843,55 +6357,6 @@ var _RelayWebSocket = class _RelayWebSocket {
         );
         return;
       }
-      const writeAuthorization = authorizeEventWrite(event, session.authenticatedPubkey);
-      if (!writeAuthorization.allowed) {
-        const prefix = session.authenticatedPubkey ? "invalid" : "auth-required";
-        this.sendOK(session.webSocket, event.id, false, `${prefix}: ${writeAuthorization.reason}`);
-        return;
-      }
-      const accountPrincipal = writeAuthorization.principal;
-      if (!excludedRateLimitKinds.has(event.kind)) {
-        const locallyAllowed = this.principalQuotas.consumePublish(accountPrincipal);
-        const durablyAllowed = locallyAllowed && await this.applyDurableQuota({
-          action: "consume-publish",
-          principal: accountPrincipal
-        });
-        if (!durablyAllowed) {
-          console.log(`Rate limit exceeded for pubkey ${accountPrincipal}`);
-          this.sendOK(session.webSocket, event.id, false, "rate-limited: slow down there chief");
-          return;
-        }
-      }
-      const isValidSignature = await verifyEventSignature(event);
-      if (!isValidSignature) {
-        console.error(`Signature verification failed for event ${event.id}`);
-        this.sendOK(session.webSocket, event.id, false, "invalid: signature verification failed");
-        return;
-      }
-      if (PAY_TO_RELAY_ENABLED) {
-        let hasPaid = await this.getCachedPaymentStatus(accountPrincipal);
-        if (hasPaid === null) {
-          hasPaid = await hasPaidForRelay(accountPrincipal, this.env);
-          this.setCachedPaymentStatus(accountPrincipal, hasPaid);
-        }
-        if (!hasPaid) {
-          const protocol = "https:";
-          const relayUrl = `${protocol}//${session.host}`;
-          console.error(`Event denied. Pubkey ${accountPrincipal} has not paid for relay access.`);
-          this.sendOK(
-            session.webSocket,
-            event.id,
-            false,
-            `blocked: payment required. Visit ${relayUrl} to pay for relay access.`
-          );
-          return;
-        }
-      }
-      if (event.kind !== 1059 && !isPubkeyAllowed(event.pubkey)) {
-        console.error(`Event denied. Pubkey ${event.pubkey} is not allowed.`);
-        this.sendOK(session.webSocket, event.id, false, "blocked: pubkey not allowed");
-        return;
-      }
       if (!isEventKindAllowed(event.kind)) {
         console.error(`Event denied. Event kind ${event.kind} is not allowed.`);
         this.sendOK(
@@ -5900,6 +6365,18 @@ var _RelayWebSocket = class _RelayWebSocket {
           false,
           `blocked: event kind ${event.kind} not allowed`
         );
+        return;
+      }
+      const writeAuthorization = authorizeEventWrite(event, session.authenticatedPubkey);
+      if (!writeAuthorization.allowed) {
+        const prefix = session.authenticatedPubkey ? "invalid" : "auth-required";
+        this.sendOK(session.webSocket, event.id, false, `${prefix}: ${writeAuthorization.reason}`);
+        return;
+      }
+      const accountPrincipal = writeAuthorization.principal;
+      if (!this.checkPubkeyAllowed(accountPrincipal)) {
+        console.error(`Event denied. Principal ${accountPrincipal} is not allowed.`);
+        this.sendOK(session.webSocket, event.id, false, "blocked: pubkey not allowed");
         return;
       }
       if (containsBlockedContent(event)) {
@@ -5919,13 +6396,51 @@ var _RelayWebSocket = class _RelayWebSocket {
           return;
         }
       }
-      const result = await processEvent(event, this.env);
+      if (!excludedRateLimitKinds.has(event.kind)) {
+        const locallyAllowed = this.principalQuotas.consumePublish(accountPrincipal);
+        const durablyAllowed = locallyAllowed && await this.applyDurableQuota({
+          action: "consume-publish",
+          principal: accountPrincipal,
+          ...session.clientKey ? { clientKey: session.clientKey } : {}
+        });
+        if (!durablyAllowed) {
+          console.log(`Rate limit exceeded for pubkey ${accountPrincipal}`);
+          this.sendOK(session.webSocket, event.id, false, "rate-limited: slow down there chief");
+          return;
+        }
+      }
+      const isValidSignature = await this.verifySignature(event);
+      if (!isValidSignature) {
+        console.error(`Signature verification failed for event ${event.id}`);
+        this.sendOK(session.webSocket, event.id, false, "invalid: signature verification failed");
+        return;
+      }
+      if (this.payToRelayEnabled) {
+        let hasPaid = await this.getCachedPaymentStatus(accountPrincipal);
+        if (hasPaid === null) {
+          hasPaid = await hasPaidForRelay(accountPrincipal, this.env, true);
+          this.setCachedPaymentStatus(accountPrincipal, hasPaid);
+        }
+        if (!hasPaid) {
+          const protocol = "https:";
+          const relayUrl = `${protocol}//${session.host}`;
+          console.error(`Event denied. Pubkey ${accountPrincipal} has not paid for relay access.`);
+          this.sendOK(
+            session.webSocket,
+            event.id,
+            false,
+            `blocked: payment required. Visit ${relayUrl} to pay for relay access.`
+          );
+          return;
+        }
+      }
+      const result = await this.runProcessEvent(event, accountPrincipal);
       if (result.bookmark) {
         session.bookmark = result.bookmark;
       }
       if (result.success) {
         this.sendOK(session.webSocket, event.id, true, result.message);
-        this.processedEvents.set(event.id, Date.now());
+        this.markEventProcessed(event.id);
         this.invalidateRelevantCaches(event);
         console.log(`DO ${this.doName} broadcasting event ${event.id}`);
         await this.broadcastEvent(event);
@@ -5938,7 +6453,7 @@ var _RelayWebSocket = class _RelayWebSocket {
     }
   }
   async handleReq(session, message) {
-    const [_, subscriptionId, ...filters] = message;
+    const [_, subscriptionId, ...rawFilters] = message;
     if (!subscriptionId || typeof subscriptionId !== "string" || subscriptionId === "" || subscriptionId.length > 64) {
       this.sendError(
         session.webSocket,
@@ -5954,45 +6469,20 @@ var _RelayWebSocket = class _RelayWebSocket {
       );
       return;
     }
-    if (filters.length === 0) {
-      this.sendClosed(session.webSocket, subscriptionId, "error: at least one filter required");
+    const sanitizedResult = sanitizeReadFilters(rawFilters, session.authenticatedPubkey);
+    if (!sanitizedResult.allowed) {
+      this.sendClosed(session.webSocket, subscriptionId, `blocked: ${sanitizedResult.reason}`);
       return;
     }
-    const validatedFilters = [];
-    for (const value of filters) {
-      if (typeof value !== "object" || value === null || Array.isArray(value)) {
-        this.sendClosed(session.webSocket, subscriptionId, "invalid: filter must be an object");
-        return;
-      }
-      const filter = value;
-      if (filter.ids) {
-        for (const id of filter.ids) {
-          if (!/^[a-f0-9]{64}$/.test(id)) {
-            this.sendClosed(
-              session.webSocket,
-              subscriptionId,
-              `invalid: Invalid event ID format: ${id}`
-            );
-            return;
-          }
-        }
-      }
-      if (filter.authors) {
-        for (const author of filter.authors) {
-          if (!/^[a-f0-9]{64}$/.test(author)) {
-            this.sendClosed(
-              session.webSocket,
-              subscriptionId,
-              `invalid: Invalid author pubkey format: ${author}`
-            );
-            return;
-          }
-        }
-      }
+    const { principal, filters: sanitizedFilters, serializedBytes } = sanitizedResult;
+    if (!this.checkPubkeyAllowed(principal)) {
+      this.sendClosed(session.webSocket, subscriptionId, "blocked: pubkey not allowed");
+      return;
+    }
+    for (const filter of sanitizedFilters) {
       if (filter.kinds) {
         const blockedKinds = filter.kinds.filter((kind) => !isEventKindAllowed(kind));
         if (blockedKinds.length > 0) {
-          console.error(`Blocked kinds in subscription: ${blockedKinds.join(", ")}`);
           this.sendClosed(
             session.webSocket,
             subscriptionId,
@@ -6001,65 +6491,64 @@ var _RelayWebSocket = class _RelayWebSocket {
           return;
         }
       }
-      if (filter.ids && filter.ids.length > 5e3) {
-        this.sendClosed(
-          session.webSocket,
-          subscriptionId,
-          "invalid: too many event IDs (max 5000)"
-        );
-        return;
-      }
-      if (filter.limit && filter.limit > 500) {
-        filter.limit = 500;
-      } else if (!filter.limit) {
-        filter.limit = 500;
-      }
-      validatedFilters.push(filter);
     }
-    const readAuthorization = authorizeReadFilters(validatedFilters, session.authenticatedPubkey);
-    if (!readAuthorization.allowed) {
-      this.sendClosed(session.webSocket, subscriptionId, `blocked: ${readAuthorization.reason}`);
+    const previousByteSize = this.subscriptionByteSizes.get(this.subscriptionByteKey(session.id, subscriptionId)) ?? 0;
+    const projectedAggregateBytes = this.aggregateSubscriptionBytes - previousByteSize + serializedBytes;
+    if (projectedAggregateBytes > MAX_AGGREGATE_SUBSCRIPTION_BYTES) {
+      this.sendClosed(
+        session.webSocket,
+        subscriptionId,
+        "rate-limited: relay subscription memory limit exceeded"
+      );
       return;
     }
-    const locallyAllowed = this.principalQuotas.consumeRequest(readAuthorization.principal);
+    const locallyAllowed = this.principalQuotas.consumeRequest(principal);
     const durablyAllowed = locallyAllowed && await this.applyDurableQuota({
       action: "consume-request",
-      principal: readAuthorization.principal
+      principal,
+      ...session.clientKey ? { clientKey: session.clientKey } : {}
     });
     if (!durablyAllowed) {
-      console.error(`REQ rate limit exceeded for principal ${readAuthorization.principal}`);
+      console.error(`REQ rate limit exceeded for principal ${principal}`);
       this.sendClosed(session.webSocket, subscriptionId, "rate-limited: slow down there chief");
       return;
     }
-    if (PAY_TO_RELAY_ENABLED) {
-      let hasPaid = await this.getCachedPaymentStatus(readAuthorization.principal);
+    if (this.nip05Enabled) {
+      const isValidNip05 = await this.checkNip05Valid(principal);
+      if (!isValidNip05) {
+        this.sendClosed(session.webSocket, subscriptionId, "blocked: NIP-05 validation failed");
+        return;
+      }
+    }
+    if (this.payToRelayEnabled) {
+      let hasPaid = await this.getCachedPaymentStatus(principal);
       if (hasPaid === null) {
-        hasPaid = await hasPaidForRelay(readAuthorization.principal, this.env);
-        this.setCachedPaymentStatus(readAuthorization.principal, hasPaid);
+        hasPaid = await hasPaidForRelay(principal, this.env, true);
+        this.setCachedPaymentStatus(principal, hasPaid);
       }
       if (!hasPaid) {
         this.sendClosed(session.webSocket, subscriptionId, "blocked: payment required");
         return;
       }
     }
+    if (session.closed || this.sessions.get(session.id) !== session) {
+      return;
+    }
+    const hadExisting = session.subscriptions.has(subscriptionId);
     const reservedLocally = this.principalQuotas.reserveSubscription(
-      readAuthorization.principal,
+      principal,
       session.id,
       subscriptionId
     );
     const reservedDurably = reservedLocally && await this.applyDurableQuota({
       action: "reserve-subscription",
-      principal: readAuthorization.principal,
+      principal,
       sessionId: session.id,
       subscriptionId
     });
     if (!reservedDurably) {
-      if (reservedLocally) {
-        this.principalQuotas.releaseSubscription(
-          readAuthorization.principal,
-          session.id,
-          subscriptionId
-        );
+      if (reservedLocally && !hadExisting) {
+        this.principalQuotas.releaseSubscription(principal, session.id, subscriptionId);
       }
       this.sendClosed(
         session.webSocket,
@@ -6068,13 +6557,59 @@ var _RelayWebSocket = class _RelayWebSocket {
       );
       return;
     }
-    session.subscriptions.set(subscriptionId, validatedFilters);
-    await this.saveSubscriptions(session.id, session.subscriptions);
+    if (session.closed || this.sessions.get(session.id) !== session) {
+      if (!hadExisting) {
+        this.principalQuotas.releaseSubscription(principal, session.id, subscriptionId);
+        await this.applyDurableQuota({
+          action: "release-subscription",
+          principal,
+          sessionId: session.id,
+          subscriptionId
+        });
+      }
+      return;
+    }
+    const nextSubscriptions = new Map(session.subscriptions);
+    nextSubscriptions.set(subscriptionId, sanitizedFilters);
+    try {
+      await this.saveSubscriptions(session.id, nextSubscriptions);
+    } catch (error) {
+      console.error(`Failed to persist subscription ${subscriptionId}:`, error);
+      if (!hadExisting) {
+        this.principalQuotas.releaseSubscription(principal, session.id, subscriptionId);
+        await this.applyDurableQuota({
+          action: "release-subscription",
+          principal,
+          sessionId: session.id,
+          subscriptionId
+        });
+      }
+      this.sendClosed(session.webSocket, subscriptionId, "error: failed to persist subscription");
+      return;
+    }
+    if (session.closed || this.sessions.get(session.id) !== session) {
+      await this.deleteSubscriptions(session.id);
+      if (!hadExisting) {
+        this.principalQuotas.releaseSubscription(principal, session.id, subscriptionId);
+        await this.applyDurableQuota({
+          action: "release-subscription",
+          principal,
+          sessionId: session.id,
+          subscriptionId
+        });
+      }
+      return;
+    }
+    session.subscriptions.set(subscriptionId, sanitizedFilters);
+    this.setSubscriptionByteSize(session.id, subscriptionId, serializedBytes);
     console.log(
       `New subscription ${subscriptionId} for session ${session.id} on DO ${this.doName}`
     );
     try {
-      const result = await this.getCachedOrQuery(validatedFilters, session.bookmark);
+      const result = await this.getCachedOrQuery(sanitizedFilters, session.bookmark);
+      if (session.closed || this.sessions.get(session.id) !== session) {
+        return;
+      }
       if (result.bookmark) {
         session.bookmark = result.bookmark;
       }
@@ -6098,6 +6633,7 @@ var _RelayWebSocket = class _RelayWebSocket {
     }
     const deleted = session.subscriptions.delete(subscriptionId);
     if (deleted) {
+      this.deleteSubscriptionByteSize(session.id, subscriptionId);
       if (session.authenticatedPubkey) {
         this.principalQuotas.releaseSubscription(
           session.authenticatedPubkey,
@@ -6120,42 +6656,73 @@ var _RelayWebSocket = class _RelayWebSocket {
       this.sendClosed(session.webSocket, subscriptionId, "Subscription not found");
     }
   }
+  async recordAuthFailure(session, eventId, reason) {
+    session.authFailures += 1;
+    this.sendOK(session.webSocket, eventId, false, reason);
+    if (session.authFailures >= MAX_AUTH_ATTEMPTS) {
+      const attachment = session.webSocket.deserializeAttachment();
+      if (attachment) {
+        await this.forceCloseSessionUnlocked(
+          session.webSocket,
+          attachment,
+          1008,
+          "Too many failed authentication attempts"
+        );
+      } else {
+        session.closed = true;
+        this.sessions.delete(session.id);
+        try {
+          session.webSocket.close(1008, "Too many failed authentication attempts");
+        } catch {
+        }
+      }
+    }
+  }
   // NIP-42: Handle AUTH message from client
   async handleAuth(session, authEvent) {
     let eventId = "";
     try {
+      if (session.authenticatedPubkey && !session.preAuthRateLimiter.removeToken()) {
+        await this.recordAuthFailure(session, "", "rate-limited: too many auth attempts");
+        return;
+      }
       if (!isNostrEvent(authEvent)) {
-        this.sendOK(session.webSocket, "", false, "invalid: malformed auth event");
+        await this.recordAuthFailure(session, "", "invalid: malformed auth event");
         return;
       }
       eventId = authEvent.id;
       if (authEvent.kind !== 22242) {
-        this.sendOK(
-          session.webSocket,
+        await this.recordAuthFailure(
+          session,
           authEvent.id,
-          false,
           "invalid: auth event must be kind 22242"
         );
         return;
       }
-      const isValidSignature = await verifyEventSignature(authEvent);
-      if (!isValidSignature) {
-        this.sendOK(
-          session.webSocket,
-          authEvent.id,
-          false,
-          "invalid: signature verification failed"
-        );
+      const limits = validateEventLimits(authEvent);
+      if (!limits.allowed) {
+        await this.recordAuthFailure(session, authEvent.id, `invalid: ${limits.reason}`);
+        return;
+      }
+      if (TEXT_ENCODER2.encode(authEvent.content).byteLength > MAX_AUTH_CONTENT_BYTES || authEvent.tags.length > MAX_AUTH_EVENT_TAGS) {
+        await this.recordAuthFailure(session, authEvent.id, "invalid: auth event exceeds limits");
+        return;
+      }
+      if (!session.challenge) {
+        await this.recordAuthFailure(session, authEvent.id, "invalid: no challenge was issued");
+        return;
+      }
+      if (session.authenticatedPubkey && session.authenticatedPubkey !== authEvent.pubkey) {
+        await this.recordAuthFailure(session, authEvent.id, "invalid: principal is already bound");
         return;
       }
       const now = Math.floor(Date.now() / 1e3);
       const timeDiff = Math.abs(now - authEvent.created_at);
       const timeoutSeconds = AUTH_TIMEOUT_MS / 1e3;
       if (timeDiff > timeoutSeconds) {
-        this.sendOK(
-          session.webSocket,
+        await this.recordAuthFailure(
+          session,
           authEvent.id,
-          false,
           "invalid: auth event created_at is too far from current time"
         );
         return;
@@ -6163,47 +6730,94 @@ var _RelayWebSocket = class _RelayWebSocket {
       const challengeTags = authEvent.tags.filter((tag) => tag[0] === "challenge");
       const challengeTag = challengeTags[0];
       if (challengeTags.length !== 1 || !challengeTag?.[1]) {
-        this.sendOK(session.webSocket, authEvent.id, false, "invalid: missing challenge tag");
-        return;
-      }
-      if (!session.challenge) {
-        this.sendOK(session.webSocket, authEvent.id, false, "invalid: no challenge was issued");
+        await this.recordAuthFailure(session, authEvent.id, "invalid: missing challenge tag");
         return;
       }
       if (challengeTag[1] !== session.challenge) {
-        this.sendOK(session.webSocket, authEvent.id, false, "invalid: challenge mismatch");
+        await this.recordAuthFailure(session, authEvent.id, "invalid: challenge mismatch");
         return;
       }
       const relayTags = authEvent.tags.filter((tag) => tag[0] === "relay");
       const relayTag = relayTags[0];
       if (relayTags.length !== 1 || !relayTag?.[1]) {
-        this.sendOK(session.webSocket, authEvent.id, false, "invalid: missing relay tag");
+        await this.recordAuthFailure(session, authEvent.id, "invalid: missing relay tag");
         return;
       }
       const authRelayUrl = normalizeAuthRelayUrl(relayTag[1]);
       if (!authRelayUrl || authRelayUrl !== session.relayUrl) {
-        this.sendOK(
-          session.webSocket,
+        await this.recordAuthFailure(
+          session,
           authEvent.id,
-          false,
           `invalid: relay URL mismatch (expected ${session.relayUrl})`
         );
         return;
       }
-      if (session.authenticatedPubkey && session.authenticatedPubkey !== authEvent.pubkey) {
-        this.sendOK(session.webSocket, authEvent.id, false, "invalid: principal is already bound");
+      if (!this.checkPubkeyAllowed(authEvent.pubkey)) {
+        await this.recordAuthFailure(session, authEvent.id, "blocked: pubkey not allowed");
+        return;
+      }
+      const isValidSignature = await this.verifySignature(authEvent);
+      if (!isValidSignature) {
+        await this.recordAuthFailure(
+          session,
+          authEvent.id,
+          "invalid: signature verification failed"
+        );
+        return;
+      }
+      if (this.payToRelayEnabled) {
+        const hasPaid = await hasPaidForRelay(authEvent.pubkey, this.env, true);
+        this.setCachedPaymentStatus(authEvent.pubkey, hasPaid);
+        if (!hasPaid) {
+          await this.recordAuthFailure(session, authEvent.id, "blocked: payment required");
+          return;
+        }
+      }
+      if (this.nip05Enabled) {
+        const isValidNip05 = await this.checkNip05Valid(authEvent.pubkey);
+        if (!isValidNip05) {
+          await this.recordAuthFailure(session, authEvent.id, "blocked: NIP-05 validation failed");
+          return;
+        }
+      }
+      const reservedAuth = await this.applyDurableQuota({
+        action: "reserve-auth-session",
+        sessionId: session.id,
+        ...session.clientKey ? { clientKey: session.clientKey } : {}
+      });
+      if (!reservedAuth) {
+        await this.recordAuthFailure(
+          session,
+          authEvent.id,
+          "rate-limited: connection quota exceeded"
+        );
+        const attachment = session.webSocket.deserializeAttachment();
+        if (attachment && !session.closed) {
+          await this.forceCloseSessionUnlocked(
+            session.webSocket,
+            attachment,
+            1008,
+            "Connection quota exceeded"
+          );
+        }
+        return;
+      }
+      if (session.closed || this.sessions.get(session.id) !== session) {
+        await this.applyDurableQuota({
+          action: "release-auth-session",
+          sessionId: session.id
+        });
         return;
       }
       session.authenticatedPubkey = authEvent.pubkey;
       session.challenge = void 0;
-      await this.applyDurableQuota({ action: "release-preauth", sessionId: session.id });
+      session.authFailures = 0;
       this.sendOK(session.webSocket, authEvent.id, true, "");
     } catch (error) {
       console.error("Error handling AUTH:", error);
-      this.sendOK(
-        session.webSocket,
+      await this.recordAuthFailure(
+        session,
         eventId,
-        false,
         "error: internal authentication processing failed"
       );
     }
@@ -6215,35 +6829,42 @@ var _RelayWebSocket = class _RelayWebSocket {
   async broadcastToLocalSessions(event) {
     let broadcastCount = 0;
     const activeWebSockets = this.state.getWebSockets();
+    const giftWrapRecipient = event.kind === REDSHIFT_GIFT_WRAP_KIND ? getRedshiftRecipient(event) : null;
+    const eventRecipients = /* @__PURE__ */ new Set();
+    for (const tag of event.tags) {
+      if (tag[0] === "p" && tag[1]) {
+        eventRecipients.add(tag[1]);
+      }
+    }
+    const checkedPayment = /* @__PURE__ */ new Map();
     for (const ws of activeWebSockets) {
       const attachment = ws.deserializeAttachment();
-      if (!attachment) continue;
-      let session = this.sessions.get(attachment.sessionId);
-      if (!session) {
-        const subscriptions = await this.loadSubscriptions(attachment.sessionId);
-        session = {
-          id: attachment.sessionId,
-          webSocket: ws,
-          subscriptions,
-          pubkeyRateLimiter: new RateLimiter(PUBKEY_RATE_LIMIT.rate, PUBKEY_RATE_LIMIT.capacity),
-          reqRateLimiter: new RateLimiter(REQ_RATE_LIMIT.rate, REQ_RATE_LIMIT.capacity),
-          bookmark: attachment.bookmark,
-          host: attachment.host,
-          relayUrl: attachment.relayUrl,
-          challenge: AUTH_REQUIRED && !attachment.authenticatedPubkey ? this.generateAuthChallenge() : void 0,
-          authenticatedPubkey: attachment.authenticatedPubkey
-        };
-        this.sessions.set(attachment.sessionId, session);
-        if (attachment.authenticatedPubkey) {
-          for (const subscriptionId of subscriptions.keys()) {
-            this.principalQuotas.reserveSubscription(
-              attachment.authenticatedPubkey,
-              attachment.sessionId,
-              subscriptionId
-            );
-          }
+      if (!attachment || !attachment.authenticatedPubkey) continue;
+      const principal = attachment.authenticatedPubkey;
+      if (event.kind === REDSHIFT_GIFT_WRAP_KIND) {
+        if (!giftWrapRecipient || giftWrapRecipient !== principal) continue;
+      } else if (eventRecipients.size > 0 && !eventRecipients.has(principal)) {
+        continue;
+      }
+      if (!this.checkPubkeyAllowed(principal)) {
+        await this.forceCloseSession(ws, attachment, 1008, "Pubkey not allowed");
+        continue;
+      }
+      if (this.payToRelayEnabled) {
+        let hasPaid = checkedPayment.get(principal);
+        if (hasPaid === void 0) {
+          const cached = await this.getCachedPaymentStatus(principal);
+          hasPaid = cached !== null ? cached : await hasPaidForRelay(principal, this.env, true);
+          this.setCachedPaymentStatus(principal, hasPaid);
+          checkedPayment.set(principal, hasPaid);
+        }
+        if (!hasPaid) {
+          await this.forceCloseSession(ws, attachment, 1008, "Payment required");
+          continue;
         }
       }
+      const session = await this.getOrRestoreSession(ws, attachment, false);
+      if (!session || session.closed) continue;
       for (const [subscriptionId, filters] of session.subscriptions) {
         if (authorizeReadFilters(filters, session.authenticatedPubkey).allowed && this.matchesFilters(event, filters)) {
           try {
@@ -6310,26 +6931,38 @@ var _RelayWebSocket = class _RelayWebSocket {
     return filters.some((filter) => this.matchesFilter(event, filter));
   }
   matchesFilter(event, filter) {
+    if (filter.kinds && filter.kinds.length > 0 && !filter.kinds.includes(event.kind)) {
+      return false;
+    }
+    if (filter["#p"] && filter["#p"].length > 0) {
+      const pValues = event.tags.filter((tag) => tag[0] === "p").map((tag) => tag[1]);
+      if (!filter["#p"].some((v) => pValues.includes(v))) {
+        return false;
+      }
+    }
+    if (filter["#t"] && filter["#t"].length > 0) {
+      const tValues = event.tags.filter((tag) => tag[0] === "t").map((tag) => tag[1]);
+      if (!filter["#t"].some((v) => tValues.includes(v))) {
+        return false;
+      }
+    }
+    if (filter.since !== void 0 && event.created_at < filter.since) {
+      return false;
+    }
+    if (filter.until !== void 0 && event.created_at > filter.until) {
+      return false;
+    }
     if (filter.ids && filter.ids.length > 0 && !filter.ids.includes(event.id)) {
       return false;
     }
     if (filter.authors && filter.authors.length > 0 && !filter.authors.includes(event.pubkey)) {
       return false;
     }
-    if (filter.kinds && filter.kinds.length > 0 && !filter.kinds.includes(event.kind)) {
-      return false;
-    }
-    if (filter.since && event.created_at < filter.since) {
-      return false;
-    }
-    if (filter.until && event.created_at > filter.until) {
-      return false;
-    }
     for (const [key, values] of getTagFilterEntries(filter)) {
+      if (key === "#p" || key === "#t") continue;
       const tagName = key.substring(1);
       const eventTagValues = event.tags.filter((tag) => tag[0] === tagName).map((tag) => tag[1]);
-      const hasMatch = values.some((v) => eventTagValues.includes(v));
-      if (!hasMatch) {
+      if (!values.some((v) => eventTagValues.includes(v))) {
         return false;
       }
     }
@@ -6432,15 +7065,27 @@ var RelayWebSocket = _RelayWebSocket;
 
 // src/quota-object.ts
 var SUBSCRIPTION_LEASE_MS = 60 * 60 * 1e3;
+var AUTH_SESSION_LEASE_MS = 60 * 60 * 1e3;
 var PREAUTH_LEASE_MS = MAX_PREAUTH_HANDSHAKE_MS;
 var MAX_PREAUTH_CONNECTIONS = 500;
 var MAX_PREAUTH_PER_CLIENT = 10;
+var RATE_KEY_IDLE_MS = 5 * 60 * 1e3;
+var CLEANUP_ALARM_DELAY_MS = 5 * 60 * 1e3;
+var CLEANUP_PAGE_SIZE = 128;
 function isQuotaRequest(value) {
   if (!value || typeof value !== "object") return false;
   const request = value;
   return typeof request.action === "string";
 }
 __name(isQuotaRequest, "isQuotaRequest");
+async function deleteKeyIfSupported(storage, key, emptyFallback) {
+  if (typeof storage.delete === "function") {
+    await storage.delete(key);
+  } else {
+    await storage.put(key, emptyFallback);
+  }
+}
+__name(deleteKeyIfSupported, "deleteKeyIfSupported");
 var _PrincipalQuota = class _PrincipalQuota {
   constructor(state) {
     this.state = state;
@@ -6449,85 +7094,403 @@ var _PrincipalQuota = class _PrincipalQuota {
     if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
     const body = await request.json();
     if (!isQuotaRequest(body)) return Response.json({ allowed: false }, { status: 400 });
-    const allowed = await this.apply(body);
-    return Response.json({ allowed });
+    const result = await this.apply(body);
+    return Response.json(result);
+  }
+  async alarm() {
+    if (typeof this.state.storage.list !== "function") return;
+    const now = Date.now();
+    let startAfter;
+    let hasRemainingKeys = false;
+    for (; ; ) {
+      const page = await this.state.storage.list({
+        limit: CLEANUP_PAGE_SIZE,
+        ...startAfter ? { startAfter } : {}
+      });
+      if (page.size === 0) break;
+      let lastKey;
+      const keysToDelete = [];
+      for (const [key, value] of page) {
+        lastKey = key;
+        if (key.startsWith("rate:")) {
+          const rateState = value;
+          if (!rateState || now - rateState.updatedAt >= RATE_KEY_IDLE_MS) {
+            keysToDelete.push(key);
+          } else {
+            hasRemainingKeys = true;
+          }
+        } else if (key.startsWith("subscriptions:")) {
+          const leaseState = value;
+          if (!leaseState || !leaseState.entries) {
+            keysToDelete.push(key);
+            continue;
+          }
+          let changed = false;
+          for (const [entry, expiresAt] of Object.entries(leaseState.entries)) {
+            if (expiresAt <= now) {
+              delete leaseState.entries[entry];
+              changed = true;
+            }
+          }
+          if (Object.keys(leaseState.entries).length === 0) {
+            keysToDelete.push(key);
+          } else {
+            if (changed) {
+              await this.state.storage.put(key, leaseState);
+            }
+            hasRemainingKeys = true;
+          }
+        } else if (key === "preauth" || key === "auth-sessions") {
+          const leaseState = value;
+          if (!leaseState || !leaseState.entries) {
+            keysToDelete.push(key);
+            continue;
+          }
+          let changed = false;
+          for (const [entry, raw] of Object.entries(leaseState.entries)) {
+            const expiresAt = typeof raw === "number" ? raw : raw.expiresAt;
+            if (expiresAt <= now) {
+              delete leaseState.entries[entry];
+              changed = true;
+            }
+          }
+          if (Object.keys(leaseState.entries).length === 0) {
+            keysToDelete.push(key);
+          } else {
+            if (changed) {
+              await this.state.storage.put(key, leaseState);
+            }
+            hasRemainingKeys = true;
+          }
+        } else {
+          hasRemainingKeys = true;
+        }
+      }
+      if (keysToDelete.length > 0 && typeof this.state.storage.delete === "function") {
+        await this.state.storage.delete(keysToDelete);
+      }
+      if (page.size < CLEANUP_PAGE_SIZE || !lastKey) break;
+      startAfter = lastKey;
+    }
+    if (hasRemainingKeys && typeof this.state.storage.setAlarm === "function") {
+      await this.state.storage.setAlarm(Date.now() + CLEANUP_ALARM_DELAY_MS);
+    }
+  }
+  async scheduleCleanupAlarmIfNeeded() {
+    if (typeof this.state.storage.getAlarm !== "function" || typeof this.state.storage.setAlarm !== "function") {
+      return;
+    }
+    const existing = await this.state.storage.getAlarm();
+    if (existing === null) {
+      await this.state.storage.setAlarm(Date.now() + CLEANUP_ALARM_DELAY_MS);
+    }
   }
   async apply(request) {
     switch (request.action) {
       case "consume-publish":
-        return request.principal ? this.consume("publish", request.principal, PUBKEY_RATE_LIMIT) : false;
+        return {
+          allowed: request.principal ? await this.consume(
+            "publish",
+            request.principal,
+            PUBKEY_RATE_LIMIT,
+            request.clientKey,
+            IP_PUBLISH_RATE_LIMIT
+          ) : false
+        };
       case "consume-request":
-        return request.principal ? this.consume("request", request.principal, REQ_RATE_LIMIT) : false;
+        return {
+          allowed: request.principal ? await this.consume(
+            "request",
+            request.principal,
+            REQ_RATE_LIMIT,
+            request.clientKey,
+            IP_REQ_RATE_LIMIT
+          ) : false
+        };
       case "reserve-subscription":
-        return request.principal && request.sessionId && request.subscriptionId ? this.reserveSubscription(request.principal, request.sessionId, request.subscriptionId) : false;
+        return {
+          allowed: request.principal && request.sessionId && request.subscriptionId ? await this.reserveSubscription(
+            request.principal,
+            request.sessionId,
+            request.subscriptionId
+          ) : false
+        };
       case "release-subscription":
-        return request.principal && request.sessionId && request.subscriptionId ? this.releaseSubscription(request.principal, request.sessionId, request.subscriptionId) : false;
+        return {
+          allowed: request.principal && request.sessionId && request.subscriptionId ? await this.releaseSubscription(
+            request.principal,
+            request.sessionId,
+            request.subscriptionId
+          ) : false
+        };
       case "release-session":
-        return request.principal && request.sessionId ? this.releaseSession(request.principal, request.sessionId) : false;
+        return {
+          allowed: request.principal && request.sessionId ? await this.releaseSession(request.principal, request.sessionId) : false
+        };
       case "reserve-preauth":
-        return request.sessionId ? this.reservePreAuth(request.sessionId, request.clientKey) : false;
+        return {
+          allowed: request.sessionId ? await this.reserveClientLease(
+            "preauth",
+            request.sessionId,
+            PREAUTH_LEASE_MS,
+            MAX_PREAUTH_CONNECTIONS,
+            MAX_PREAUTH_PER_CLIENT,
+            request.clientKey
+          ) : false
+        };
       case "release-preauth":
-        return request.sessionId ? this.releasePreAuth(request.sessionId) : false;
+        return {
+          allowed: request.sessionId ? await this.releaseClientLease("preauth", request.sessionId) : false
+        };
+      case "reserve-auth-session":
+        return {
+          allowed: request.sessionId ? await this.reserveAuthSession(request.sessionId, request.clientKey) : false
+        };
+      case "release-auth-session":
+        return {
+          allowed: request.sessionId ? await this.releaseClientLease("auth-sessions", request.sessionId) : false
+        };
+      case "renew-session":
+        return request.principal && request.sessionId ? await this.renewSession(
+          request.principal,
+          request.sessionId,
+          Array.isArray(request.subscriptionIds) ? request.subscriptionIds : [],
+          request.clientKey
+        ) : { allowed: false, validSubscriptionIds: [] };
+      default:
+        return { allowed: false };
     }
   }
-  async consume(type, principal, config) {
-    return this.state.storage.transaction(async (transaction) => {
-      const key = `rate:${type}:${principal}`;
+  async consume(type, principal, principalConfig, clientKey, ipConfig) {
+    const allowed = await this.state.storage.transaction(async (transaction) => {
       const now = Date.now();
-      const previous = await transaction.get(key);
-      const elapsed = previous ? Math.max(0, now - previous.updatedAt) : 0;
-      const available = previous ? Math.min(config.capacity, previous.tokens + elapsed * config.rate) : config.capacity;
-      const allowed = available >= 1;
-      await transaction.put(key, {
-        tokens: allowed ? available - 1 : available,
-        updatedAt: now
-      });
-      return allowed;
+      const principalKey = `rate:${type}:${principal}`;
+      const previousPrincipal = await transaction.get(principalKey);
+      const principalElapsed = previousPrincipal ? Math.max(0, now - previousPrincipal.updatedAt) : 0;
+      const principalAvailable = previousPrincipal ? Math.min(
+        principalConfig.capacity,
+        previousPrincipal.tokens + principalElapsed * principalConfig.rate
+      ) : principalConfig.capacity;
+      let ipAvailable = Number.POSITIVE_INFINITY;
+      const ipKey = clientKey && ipConfig ? `rate:ip-${type}:${clientKey}` : null;
+      if (ipKey && ipConfig) {
+        const previousIp = await transaction.get(ipKey);
+        const ipElapsed = previousIp ? Math.max(0, now - previousIp.updatedAt) : 0;
+        ipAvailable = previousIp ? Math.min(ipConfig.capacity, previousIp.tokens + ipElapsed * ipConfig.rate) : ipConfig.capacity;
+      }
+      const bothAllowed = principalAvailable >= 1 && ipAvailable >= 1;
+      if (bothAllowed) {
+        await transaction.put(principalKey, {
+          tokens: principalAvailable - 1,
+          updatedAt: now
+        });
+        if (ipKey) {
+          await transaction.put(ipKey, {
+            tokens: ipAvailable - 1,
+            updatedAt: now
+          });
+        }
+      } else {
+        if (previousPrincipal) {
+          if (principalAvailable >= principalConfig.capacity) {
+            await deleteKeyIfSupported(transaction, principalKey, {
+              tokens: principalConfig.capacity,
+              updatedAt: now
+            });
+          } else {
+            await transaction.put(principalKey, {
+              tokens: principalAvailable,
+              updatedAt: now
+            });
+          }
+        }
+        if (ipKey && ipConfig && ipAvailable < ipConfig.capacity) {
+          await transaction.put(ipKey, {
+            tokens: ipAvailable,
+            updatedAt: now
+          });
+        }
+      }
+      return bothAllowed;
     });
+    if (allowed) {
+      await this.scheduleCleanupAlarmIfNeeded();
+    }
+    return allowed;
   }
   async reserveSubscription(principal, sessionId, subscriptionId) {
-    return this.state.storage.transaction(async (transaction) => {
+    const allowed = await this.state.storage.transaction(async (transaction) => {
       const key = `subscriptions:${principal}`;
       const state = await transaction.get(key) ?? { entries: {} };
       const now = Date.now();
+      let pruned = false;
       for (const [entry2, expiresAt] of Object.entries(state.entries)) {
-        if (expiresAt <= now) delete state.entries[entry2];
+        if (expiresAt <= now) {
+          delete state.entries[entry2];
+          pruned = true;
+        }
       }
       const entry = `${sessionId}\0${subscriptionId}`;
       if (!Object.prototype.hasOwnProperty.call(state.entries, entry) && Object.keys(state.entries).length >= MAX_PRINCIPAL_SUBSCRIPTIONS) {
+        if (pruned) {
+          if (Object.keys(state.entries).length === 0) {
+            await deleteKeyIfSupported(transaction, key, { entries: {} });
+          } else {
+            await transaction.put(key, state);
+          }
+        }
         return false;
       }
       state.entries[entry] = now + SUBSCRIPTION_LEASE_MS;
       await transaction.put(key, state);
       return true;
     });
+    if (allowed) {
+      await this.scheduleCleanupAlarmIfNeeded();
+    }
+    return allowed;
   }
   async releaseSubscription(principal, sessionId, subscriptionId) {
     return this.state.storage.transaction(async (transaction) => {
       const key = `subscriptions:${principal}`;
       const state = await transaction.get(key);
       if (!state) return true;
+      const now = Date.now();
       delete state.entries[`${sessionId}\0${subscriptionId}`];
-      await transaction.put(key, state);
+      for (const [entry, expiresAt] of Object.entries(state.entries)) {
+        if (expiresAt <= now) delete state.entries[entry];
+      }
+      if (Object.keys(state.entries).length === 0) {
+        await deleteKeyIfSupported(transaction, key, { entries: {} });
+      } else {
+        await transaction.put(key, state);
+      }
       return true;
     });
   }
   async releaseSession(principal, sessionId) {
     return this.state.storage.transaction(async (transaction) => {
-      const key = `subscriptions:${principal}`;
-      const state = await transaction.get(key);
-      if (!state) return true;
-      const prefix = `${sessionId}\0`;
-      for (const entry of Object.keys(state.entries)) {
-        if (entry.startsWith(prefix)) delete state.entries[entry];
+      const now = Date.now();
+      const subKey = `subscriptions:${principal}`;
+      const state = await transaction.get(subKey);
+      if (state) {
+        const prefix = `${sessionId}\0`;
+        for (const [entry, expiresAt] of Object.entries(state.entries)) {
+          if (entry.startsWith(prefix) || expiresAt <= now) {
+            delete state.entries[entry];
+          }
+        }
+        if (Object.keys(state.entries).length === 0) {
+          await deleteKeyIfSupported(transaction, subKey, { entries: {} });
+        } else {
+          await transaction.put(subKey, state);
+        }
       }
-      await transaction.put(key, state);
+      for (const leaseKey of ["auth-sessions", "preauth"]) {
+        const leaseState = await transaction.get(leaseKey);
+        if (leaseState && Object.prototype.hasOwnProperty.call(leaseState.entries, sessionId)) {
+          delete leaseState.entries[sessionId];
+          if (Object.keys(leaseState.entries).length === 0) {
+            await deleteKeyIfSupported(transaction, leaseKey, { entries: {} });
+          } else {
+            await transaction.put(leaseKey, leaseState);
+          }
+        }
+      }
       return true;
     });
   }
-  async reservePreAuth(sessionId, clientKey) {
-    return this.state.storage.transaction(async (transaction) => {
-      const key = "preauth";
+  async reserveAuthSession(sessionId, clientKey) {
+    const allowed = await this.state.storage.transaction(async (transaction) => {
+      const now = Date.now();
+      const key = "auth-sessions";
+      const state = await transaction.get(key) ?? { entries: {} };
+      let clientActive = 0;
+      for (const [entry, raw] of Object.entries(state.entries)) {
+        const expiresAt = typeof raw === "number" ? raw : raw.expiresAt;
+        if (expiresAt <= now) {
+          delete state.entries[entry];
+          continue;
+        }
+        if (clientKey && entry !== sessionId && typeof raw !== "number" && raw.clientKey === clientKey) {
+          clientActive += 1;
+        }
+      }
+      if (clientKey && clientActive >= MAX_AUTH_CONNECTIONS_PER_CLIENT) {
+        return false;
+      }
+      if (!Object.prototype.hasOwnProperty.call(state.entries, sessionId) && Object.keys(state.entries).length >= MAX_GLOBAL_AUTH_CONNECTIONS) {
+        return false;
+      }
+      state.entries[sessionId] = clientKey ? { expiresAt: now + AUTH_SESSION_LEASE_MS, clientKey } : { expiresAt: now + AUTH_SESSION_LEASE_MS };
+      await transaction.put(key, state);
+      const preauthState = await transaction.get("preauth");
+      if (preauthState && Object.prototype.hasOwnProperty.call(preauthState.entries, sessionId)) {
+        delete preauthState.entries[sessionId];
+        if (Object.keys(preauthState.entries).length === 0) {
+          await deleteKeyIfSupported(transaction, "preauth", { entries: {} });
+        } else {
+          await transaction.put("preauth", preauthState);
+        }
+      }
+      return true;
+    });
+    if (allowed) {
+      await this.scheduleCleanupAlarmIfNeeded();
+    }
+    return allowed;
+  }
+  async renewSession(principal, sessionId, subscriptionIds, clientKey) {
+    const result = await this.state.storage.transaction(async (transaction) => {
+      const now = Date.now();
+      const authKey = "auth-sessions";
+      const authState = await transaction.get(authKey) ?? { entries: {} };
+      let clientActive = 0;
+      for (const [entry, raw] of Object.entries(authState.entries)) {
+        const expiresAt = typeof raw === "number" ? raw : raw.expiresAt;
+        if (expiresAt <= now) {
+          delete authState.entries[entry];
+          continue;
+        }
+        if (clientKey && entry !== sessionId && typeof raw !== "number" && raw.clientKey === clientKey) {
+          clientActive += 1;
+        }
+      }
+      if (clientKey && clientActive >= MAX_AUTH_CONNECTIONS_PER_CLIENT || !Object.prototype.hasOwnProperty.call(authState.entries, sessionId) && Object.keys(authState.entries).length >= MAX_GLOBAL_AUTH_CONNECTIONS) {
+        return { allowed: false, validSubscriptionIds: [] };
+      }
+      authState.entries[sessionId] = clientKey ? { expiresAt: now + AUTH_SESSION_LEASE_MS, clientKey } : { expiresAt: now + AUTH_SESSION_LEASE_MS };
+      await transaction.put(authKey, authState);
+      const subKey = `subscriptions:${principal}`;
+      const subState = await transaction.get(subKey) ?? { entries: {} };
+      for (const [entry, expiresAt] of Object.entries(subState.entries)) {
+        if (expiresAt <= now) delete subState.entries[entry];
+      }
+      const validSubscriptionIds = [];
+      const seenSubIds = /* @__PURE__ */ new Set();
+      for (const subId of subscriptionIds) {
+        if (typeof subId !== "string" || !subId || seenSubIds.has(subId)) continue;
+        seenSubIds.add(subId);
+        const entry = `${sessionId}\0${subId}`;
+        if (Object.prototype.hasOwnProperty.call(subState.entries, entry) || Object.keys(subState.entries).length < MAX_PRINCIPAL_SUBSCRIPTIONS) {
+          subState.entries[entry] = now + SUBSCRIPTION_LEASE_MS;
+          validSubscriptionIds.push(subId);
+        }
+      }
+      if (Object.keys(subState.entries).length === 0) {
+        await deleteKeyIfSupported(transaction, subKey, { entries: {} });
+      } else {
+        await transaction.put(subKey, subState);
+      }
+      return { allowed: true, validSubscriptionIds };
+    });
+    if (result.allowed) {
+      await this.scheduleCleanupAlarmIfNeeded();
+    }
+    return result;
+  }
+  async reserveClientLease(key, sessionId, leaseMs, maxGlobal, maxPerClient, clientKey) {
+    const allowed = await this.state.storage.transaction(async (transaction) => {
       const state = await transaction.get(key) ?? { entries: {} };
       const now = Date.now();
       let clientActive = 0;
@@ -6541,23 +7504,36 @@ var _PrincipalQuota = class _PrincipalQuota {
           clientActive += 1;
         }
       }
-      if (clientKey && clientActive >= MAX_PREAUTH_PER_CLIENT) {
+      if (clientKey && clientActive >= maxPerClient) {
         return false;
       }
-      if (!Object.prototype.hasOwnProperty.call(state.entries, sessionId) && Object.keys(state.entries).length >= MAX_PREAUTH_CONNECTIONS) {
+      if (!Object.prototype.hasOwnProperty.call(state.entries, sessionId) && Object.keys(state.entries).length >= maxGlobal) {
         return false;
       }
-      state.entries[sessionId] = clientKey ? { expiresAt: now + PREAUTH_LEASE_MS, clientKey } : { expiresAt: now + PREAUTH_LEASE_MS };
+      state.entries[sessionId] = clientKey ? { expiresAt: now + leaseMs, clientKey } : { expiresAt: now + leaseMs };
       await transaction.put(key, state);
       return true;
     });
+    if (allowed) {
+      await this.scheduleCleanupAlarmIfNeeded();
+    }
+    return allowed;
   }
-  async releasePreAuth(sessionId) {
+  async releaseClientLease(key, sessionId) {
     return this.state.storage.transaction(async (transaction) => {
-      const state = await transaction.get("preauth");
+      const state = await transaction.get(key);
       if (!state) return true;
+      const now = Date.now();
       delete state.entries[sessionId];
-      await transaction.put("preauth", state);
+      for (const [entry, raw] of Object.entries(state.entries)) {
+        const expiresAt = typeof raw === "number" ? raw : raw.expiresAt;
+        if (expiresAt <= now) delete state.entries[entry];
+      }
+      if (Object.keys(state.entries).length === 0) {
+        await deleteKeyIfSupported(transaction, key, { entries: {} });
+      } else {
+        await transaction.put(key, state);
+      }
       return true;
     });
   }

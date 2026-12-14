@@ -56,6 +56,7 @@ vi.mock('$lib/rate-limiter', async (importOriginal) => {
 
 import {
 	disconnect,
+	isRelayIngestionHalted,
 	publishEvent,
 	refreshRedshiftEvents,
 	retryPublication,
@@ -63,6 +64,7 @@ import {
 import {
 	clearPublicationRecovery,
 	getPublicationRecoveryRecord,
+	getPublicationRecoveryState,
 } from '$lib/stores/publication-recovery.svelte';
 
 const privateKey = generateSecretKey();
@@ -192,5 +194,63 @@ describe('Nostr publication recovery', () => {
 		disconnect();
 		expect(getPublicationRecoveryRecord(event.id)).toBeUndefined();
 		expect(sessionStorage.length).toBe(0);
+	});
+
+	it('isolates a flooded relay during refreshRedshiftEvents without halting the live session (F-8b21787e7c, F-e2ee5cb68e)', async () => {
+		const floodedEvent = signedEvent();
+		const honestEvent = signedEvent();
+		const forgedHonest: NostrEvent = {
+			...honestEvent,
+			content: 'forged',
+			sig: '0'.repeat(128),
+		};
+		const oversized: NostrEvent = {
+			...floodedEvent,
+			id: '7'.repeat(64),
+			content: 'x'.repeat(2 * 1024 * 1024 + 1),
+		};
+
+		let callCount = 0;
+		mockRequest.mockImplementation(() => {
+			callCount++;
+			if (callCount === 1) {
+				// First relay sends forged honest event, its own event, then trips budget with oversized payload
+				return of(forgedHonest, floodedEvent, oversized);
+			}
+			// Healthy relay delivers authentic honestEvent
+			return of(honestEvent);
+		});
+
+		const summary = await refreshRedshiftEvents(ownerPubkey);
+		expect(summary.observedEvents).toBe(1);
+		expect(isRelayIngestionHalted()).toBe(false);
+		expect(mockEvents.map((e) => e.id)).toEqual([honestEvent.id]);
+	});
+
+	it('aborts in-flight publishEvent and retryPublication on disconnect without mutating recovery error or EventStore (X-5b84f58765)', async () => {
+		const event = signedEvent();
+		await publishEvent(event, relays, { ownerPubkey, project: 'project' });
+		mockEvents.length = 0;
+
+		let resolveRetry!: (value: Array<{ ok: boolean; from: string }>) => void;
+		mockPublish.mockReset().mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					resolveRetry = resolve;
+				}),
+		);
+
+		const pendingRetry = retryPublication(event.id);
+		// Wait for publish to be invoked
+		await vi.waitFor(() => expect(mockPublish).toHaveBeenCalledTimes(1));
+		// User disconnects while retry is in flight
+		disconnect();
+		resolveRetry([{ ok: true, from: 'wss://offline.test/' }]);
+
+		await expect(pendingRetry).rejects.toThrow('session ended');
+		// Recovery panel error must remain clean and eventStore must not get User A's event
+		expect(getPublicationRecoveryState().error).toBeNull();
+		expect(getPublicationRecoveryState().retryingEventIds.size).toBe(0);
+		expect(mockEvents).toEqual([]);
 	});
 });

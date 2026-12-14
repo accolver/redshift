@@ -155,10 +155,12 @@ describe('GitHub Actions policy', () => {
 		expect(manualVerification).toContain('resolve-release:');
 		expect(manualVerification).toContain('^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$');
 		expect(manualVerification).toContain('git/ref/tags/$TAG');
+		expect(manualVerification).toContain('git/tags/$TAG_OBJ_SHA');
 		expect(manualVerification).toContain('releases/tags/$TAG');
-		expect(manualVerification).toContain('commits/$TAG');
+		expect(manualVerification).toContain('.prerelease');
+		expect(manualVerification).not.toContain('commits/$TAG');
 		expect(manualVerification).not.toContain('commits/${{ inputs.tag }}');
-		expect(manualVerification).toContain('ref: ${{ inputs.tag }}');
+		expect(manualVerification).toContain('ref: refs/tags/${{ inputs.tag }}');
 		expect(manualVerification).toContain('git rev-parse HEAD');
 		expect(manualVerification).toContain('needs.resolve-release.outputs.source_digest');
 		expect(manualVerification).toContain('scripts/test-release-containers.sh');

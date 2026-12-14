@@ -5,7 +5,7 @@ import { getProjectsState } from '$lib/stores/projects.svelte';
 import { getAuthState, getPrivateKey, getDecryptFn } from '$lib/stores/auth.svelte';
 import { eventStore } from '$lib/stores/nostr.svelte';
 import { AllGiftWrapSecretsModel, type Decryptor } from '$lib/models/gift-wrap-secrets';
-import type { Secret, Project, Environment } from '$lib/types/nostr';
+import type { Project, Environment } from '$lib/types/nostr';
 import { goto } from '$app/navigation';
 import { fuzzyMatch, matchScore } from '$lib/utils/search';
 import type { Subscription } from 'rxjs';
@@ -21,11 +21,14 @@ let searchQuery = $state('');
 let isSearching = $state(false);
 let selectedIndex = $state(0);
 
-// Cache of secrets per project/environment
-let secretsCache = $state<Map<string, Secret[]>>(new Map());
+// Cache of secret key names (never plaintext values) scoped by owner pubkey
+let secretsCache = $state<Map<string, string[]>>(new Map());
+let cacheOwnerPubkey: string | null = null;
+let loadGeneration = 0;
 
-// Track active subscriptions for cleanup
+// Track active subscriptions and private key buffer for cleanup/zeroing
 let activeSubscriptions: Subscription[] = [];
+let activePrivateKey: Uint8Array | null = null;
 
 const auth = $derived(getAuthState());
 const projectsState = $derived(getProjectsState());
@@ -35,106 +38,171 @@ interface SearchResult {
 	type: 'secret' | 'project' | 'environment';
 	project: Project;
 	environment?: Environment;
-	secret?: Secret;
+	secretKey?: string;
 	matchedText: string;
 	subtitle?: string;
 	score?: number;
 }
 
-// Load secrets for all environments when search opens
-$effect(() => {
-	if (open && auth.isConnected && auth.pubkey) {
-		loadAllSecrets();
-	}
-
-	// Cleanup when dialog closes
-	return () => {
-		for (const sub of activeSubscriptions) {
-			sub.unsubscribe();
-		}
-		activeSubscriptions = [];
-	};
-});
-
-async function loadAllSecrets() {
-	if (!auth.pubkey) return;
-
-	// Get decryption capabilities
-	const privateKey = await getPrivateKey();
-	const decryptFn = getDecryptFn();
-
-	// Build the decryptor
-	let decryptor: Decryptor | null = null;
-	if (privateKey) {
-		decryptor = { type: 'privateKey', key: privateKey };
-	} else if (decryptFn && auth.pubkey) {
-		decryptor = { type: 'decryptFn', expectedAuthor: auth.pubkey, fn: decryptFn };
-	}
-
-	if (!decryptor) {
-		// No encryption available, can't decrypt secrets
-		isSearching = false;
-		return;
-	}
-
-	isSearching = true;
-
-	// Clean up previous subscriptions
+function cleanupSearchResources() {
+	loadGeneration += 1;
 	for (const sub of activeSubscriptions) {
 		sub.unsubscribe();
 	}
 	activeSubscriptions = [];
+	if (activePrivateKey) {
+		activePrivateKey.fill(0);
+		activePrivateKey = null;
+	}
+	secretsCache = new Map();
+	cacheOwnerPubkey = null;
+	isSearching = false;
+}
 
-	const newCache = new Map<string, Secret[]>();
-	let pendingProjects = projectsState.projects.length;
+// Load secret keys for all environments when search opens
+$effect(() => {
+	const isOpen = open;
+	const isConnected = auth.isConnected;
+	const pubkey = auth.pubkey;
 
-	if (pendingProjects === 0) {
-		isSearching = false;
-		return;
+	if (isOpen && isConnected && pubkey) {
+		if (cacheOwnerPubkey !== pubkey) {
+			secretsCache = new Map();
+			cacheOwnerPubkey = pubkey;
+		}
+		const generation = ++loadGeneration;
+		void loadAllSecrets(pubkey, generation);
+	} else {
+		cleanupSearchResources();
 	}
 
-	// Subscribe to secrets for each project
-	for (const project of projectsState.projects) {
-		const envSlugs = project.environments.map((e) => e.slug);
+	// Cleanup when dialog closes, auth changes, or component unmounts
+	return () => {
+		cleanupSearchResources();
+	};
+});
 
-		if (envSlugs.length === 0) {
-			pendingProjects--;
-			if (pendingProjects === 0) {
-				secretsCache = newCache;
-				isSearching = false;
-			}
-			continue;
+async function loadAllSecrets(expectedPubkey: string, generation: number) {
+	let privateKey: Uint8Array | null = null;
+	let keepKeyActive = false;
+
+	try {
+		// Get decryption capabilities
+		privateKey = await getPrivateKey();
+		const currentAuth = getAuthState();
+		if (
+			generation !== loadGeneration ||
+			!open ||
+			!currentAuth.isConnected ||
+			currentAuth.pubkey !== expectedPubkey
+		) {
+			return;
 		}
 
-		const subscription = AllGiftWrapSecretsModel(
-			eventStore,
-			decryptor,
-			project.slug,
-			envSlugs,
-		).subscribe({
-			next: (envMap) => {
-				// Add secrets to cache with project/env key
-				for (const [envSlug, secrets] of envMap) {
-					const cacheKey = `${project.slug}/${envSlug}`;
-					newCache.set(cacheKey, secrets);
-				}
+		const decryptFn = getDecryptFn();
 
+		// Build the decryptor
+		let decryptor: Decryptor | null = null;
+		if (privateKey) {
+			decryptor = { type: 'privateKey', key: privateKey };
+		} else if (decryptFn) {
+			decryptor = { type: 'decryptFn', expectedAuthor: expectedPubkey, fn: decryptFn };
+		}
+
+		if (!decryptor) {
+			// No encryption available, can't decrypt secrets
+			secretsCache = new Map();
+			isSearching = false;
+			return;
+		}
+
+		isSearching = true;
+
+		// Clean up previous subscriptions and zero any prior key buffer
+		for (const sub of activeSubscriptions) {
+			sub.unsubscribe();
+		}
+		activeSubscriptions = [];
+		if (activePrivateKey && activePrivateKey !== privateKey) {
+			activePrivateKey.fill(0);
+			activePrivateKey = null;
+		}
+
+		const newCache = new Map<string, string[]>();
+		let pendingProjects = projectsState.projects.length;
+
+		if (pendingProjects === 0) {
+			secretsCache = new Map();
+			isSearching = false;
+			return;
+		}
+
+		if (privateKey) {
+			activePrivateKey = privateKey;
+			keepKeyActive = true;
+		}
+
+		// Subscribe to secrets for each project
+		for (const project of projectsState.projects) {
+			const envSlugs = project.environments.map((e) => e.slug);
+
+			if (envSlugs.length === 0) {
 				pendingProjects--;
-				if (pendingProjects <= 0) {
-					secretsCache = newCache;
+				if (pendingProjects === 0) {
+					if (generation === loadGeneration && open && getAuthState().pubkey === expectedPubkey) {
+						secretsCache = newCache;
+					}
 					isSearching = false;
 				}
-			},
-			error: () => {
-				pendingProjects--;
-				if (pendingProjects <= 0) {
-					secretsCache = newCache;
-					isSearching = false;
-				}
-			},
-		});
+				continue;
+			}
 
-		activeSubscriptions.push(subscription);
+			const subscription = AllGiftWrapSecretsModel(
+				eventStore,
+				decryptor,
+				project.slug,
+				envSlugs,
+			).subscribe({
+				next: (envMap) => {
+					if (
+						generation !== loadGeneration ||
+						!open ||
+						!getAuthState().isConnected ||
+						getAuthState().pubkey !== expectedPubkey
+					) {
+						return;
+					}
+					// Store only secret key names (never plaintext values), scoped by owner pubkey
+					for (const [envSlug, secrets] of envMap) {
+						const cacheKey = `${expectedPubkey}:${project.slug}/${envSlug}`;
+						newCache.set(
+							cacheKey,
+							secrets.map((secret) => secret.key),
+						);
+					}
+
+					pendingProjects--;
+					if (pendingProjects <= 0) {
+						secretsCache = new Map(newCache);
+						isSearching = false;
+					}
+				},
+				error: () => {
+					if (generation !== loadGeneration) return;
+					pendingProjects--;
+					if (pendingProjects <= 0) {
+						secretsCache = new Map(newCache);
+						isSearching = false;
+					}
+				},
+			});
+
+			activeSubscriptions.push(subscription);
+		}
+	} finally {
+		if (!keepKeyActive && privateKey) {
+			privateKey.fill(0);
+		}
 	}
 }
 
@@ -170,20 +238,21 @@ const searchResults = $derived(() => {
 				});
 			}
 
-			// Search secret keys in this environment
-			const cacheKey = `${project.slug}/${env.slug}`;
-			const secrets = secretsCache.get(cacheKey) ?? [];
+			// Search secret keys in this environment (scoped by authenticated owner pubkey)
+			const ownerPubkey = auth.pubkey;
+			const cacheKey = ownerPubkey ? `${ownerPubkey}:${project.slug}/${env.slug}` : '';
+			const secretKeys = cacheKey ? (secretsCache.get(cacheKey) ?? []) : [];
 
-			for (const secret of secrets) {
-				if (fuzzyMatch(secret.key, query)) {
+			for (const secretKey of secretKeys) {
+				if (fuzzyMatch(secretKey, query)) {
 					results.push({
 						type: 'secret',
 						project,
 						environment: env,
-						secret,
-						matchedText: secret.key,
+						secretKey,
+						matchedText: secretKey,
 						subtitle: `${project.displayName} / ${env.name}`,
-						score: matchScore(secret.key, query),
+						score: matchScore(secretKey, query),
 					});
 				}
 			}
@@ -218,10 +287,10 @@ function handleSelect(result: SearchResult) {
 
 	// Then navigate after a microtask to ensure dialog closes cleanly
 	setTimeout(() => {
-		if (result.type === 'secret' && result.environment) {
+		if (result.type === 'secret' && result.environment && result.secretKey) {
 			// Navigate to project/environment with highlight param
 			goto(
-				`/admin/projects/${result.project.slug}/${result.environment.slug}?highlight=${encodeURIComponent(result.secret!.key)}`,
+				`/admin/projects/${result.project.slug}/${result.environment.slug}?highlight=${encodeURIComponent(result.secretKey)}`,
 			);
 		} else if (result.type === 'environment' && result.environment) {
 			goto(`/admin/projects/${result.project.slug}/${result.environment.slug}`);

@@ -29,12 +29,22 @@ jobs:
             echo "Expected an exact vX.Y.Z release tag" >&2
             exit 1
           fi
-          gh api "repos/${{ github.repository }}/git/ref/tags/$TAG" >/dev/null
+          TAG_REF_JSON=$(gh api "repos/${{ github.repository }}/git/ref/tags/$TAG")
+          TAG_OBJ_TYPE=$(jq -r .object.type <<<"$TAG_REF_JSON")
+          TAG_OBJ_SHA=$(jq -r .object.sha <<<"$TAG_REF_JSON")
+          if [ "$TAG_OBJ_TYPE" = "tag" ]; then
+            SOURCE_DIGEST=$(gh api "repos/${{ github.repository }}/git/tags/$TAG_OBJ_SHA" --jq .object.sha)
+          elif [ "$TAG_OBJ_TYPE" = "commit" ]; then
+            SOURCE_DIGEST="$TAG_OBJ_SHA"
+          else
+            echo "Unexpected tag object type: $TAG_OBJ_TYPE" >&2
+            exit 1
+          fi
           RELEASE_JSON=$(gh api "repos/${{ github.repository }}/releases/tags/$TAG")
           test "$(jq -r .tag_name <<<"$RELEASE_JSON")" = "$TAG"
           test "$(jq -r .draft <<<"$RELEASE_JSON")" = "false"
-          SOURCE_DIGEST=$(gh api "repos/${{ github.repository }}/commits/$TAG" --jq .sha)
-          test -n "$SOURCE_DIGEST"
+          test "$(jq -r .prerelease <<<"$RELEASE_JSON")" = "false"
+          [[ "$SOURCE_DIGEST" =~ ^[0-9a-f]{40}$ ]]
           echo "source_digest=$SOURCE_DIGEST" >> "$GITHUB_OUTPUT"
 
   verify:
@@ -52,7 +62,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: refs/tags/${{ inputs.tag }}
       - name: Bind checkout to resolved GitHub source digest
         run: test "$(git rev-parse HEAD)" = "${{ needs.resolve-release.outputs.source_digest }}"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -79,7 +89,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: refs/tags/${{ inputs.tag }}
       - name: Bind checkout to resolved GitHub source digest
         run: test "$(git rev-parse HEAD)" = "${{ needs.resolve-release.outputs.source_digest }}"
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5

@@ -1105,7 +1105,23 @@ function createSecretsCommand(): CommandDef {
 			set: {
 				name: 'set',
 				description: 'Set the value of one secret',
-				examples: ["redshift secrets set API_KEY '123'", "redshift secrets set API_KEY='123'"],
+				examples: [
+					"redshift secrets set API_KEY '123'",
+					'printf %s "secret" | redshift secrets set API_KEY --stdin',
+					'redshift secrets set API_KEY',
+				],
+				flags: {
+					stdin: {
+						type: 'boolean',
+						description: 'read the secret value from standard input instead of process arguments',
+					},
+					'value-stdin': {
+						type: 'boolean',
+						description: 'alias for --stdin',
+						aliasOf: 'stdin',
+						hidden: true,
+					},
+				},
 				positionals: [
 					{
 						name: 'secret',
@@ -1113,7 +1129,7 @@ function createSecretsCommand(): CommandDef {
 					},
 					{
 						name: 'value',
-						description: 'Secret value when the first argument is a key',
+						description: 'Secret value when the first argument is a key (omit for hidden prompt)',
 						required: false,
 					},
 				],

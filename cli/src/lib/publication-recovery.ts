@@ -15,6 +15,13 @@ const EVENT_ID_PATTERN = /^[0-9a-f]{64}$/;
 const PUBKEY_PATTERN = /^[0-9a-f]{64}$/;
 const RECORD_SUFFIX = '.json';
 
+class ExpiredRecoveryRecordError extends RecoveryError {
+	constructor() {
+		super('Recovery record is expired');
+		this.name = 'ExpiredRecoveryRecordError';
+	}
+}
+
 export interface RecoveryRecord {
 	version: typeof RECOVERY_SCHEMA_VERSION;
 	ownerPubkey: string;
@@ -115,7 +122,7 @@ export function validateRecoveryRecord(value: unknown): RecoveryRecord {
 		throw new RecoveryError('Recovery timestamp is in the future');
 	}
 	if (Date.now() - updatedAt > PUBLICATION_RECOVERY_LIMITS.maxAgeMs) {
-		throw new RecoveryError('Recovery record is expired');
+		throw new ExpiredRecoveryRecordError();
 	}
 
 	if (
@@ -289,10 +296,21 @@ export async function listRecoveryRecords(): Promise<RecoveryRecord[]> {
 			throw new RecoveryError('Recovery directory exceeds the record limit');
 		}
 		const records: RecoveryRecord[] = [];
+		let pruned = false;
 		for (const name of recordNames.sort()) {
 			const eventId = basename(name, RECORD_SUFFIX);
-			records.push(await loadRecoveryRecordFile(eventId));
+			try {
+				records.push(await loadRecoveryRecordFile(eventId));
+			} catch (error) {
+				if (error instanceof ExpiredRecoveryRecordError) {
+					await unlinkRegularRecordIfPresent(eventId);
+					pruned = true;
+					continue;
+				}
+				throw error;
+			}
 		}
+		if (pruned) await syncDirectory();
 		return records.sort(
 			(a, b) => a.createdAt - b.createdAt || a.event.id.localeCompare(b.event.id),
 		);
@@ -477,9 +495,77 @@ async function ensureRecoveryDir() {
 	}
 }
 
+async function unlinkRegularRecordIfPresent(eventId: string): Promise<boolean> {
+	const path = recordPath(eventId);
+	const entry = await lstat(path).catch((error: unknown) => {
+		if (isNotFound(error)) return null;
+		throw new RecoveryError(`Failed to inspect recovery record ${eventId}`, error);
+	});
+	if (!entry) return false;
+	if (!entry.isFile() || entry.isSymbolicLink()) {
+		throw new RecoveryError('Recovery record must be a regular file');
+	}
+	await unlink(path);
+	return true;
+}
+
+function isEvictableQuorumSucceededNotice(record: RecoveryRecord): boolean {
+	return (
+		record.report.accepted.length >= record.report.required &&
+		record.report.outcomes.every(({ state }) => state !== 'unavailable')
+	);
+}
+
 async function enforceRecordCapacity(eventId: string, maxRecords: number) {
 	const entries = (await readdir(getRecoveryDir())).filter((name) => name.endsWith(RECORD_SUFFIX));
-	if (!entries.includes(`${eventId}${RECORD_SUFFIX}`) && entries.length >= maxRecords) {
+	if (entries.includes(`${eventId}${RECORD_SUFFIX}`) || entries.length < maxRecords) {
+		return;
+	}
+
+	let remainingCount = entries.length;
+	let mutated = false;
+	const evictableNotices: RecoveryRecord[] = [];
+
+	// First pass: prune expired records and collect non-retryable quorum-succeeded notices.
+	for (const name of entries.sort()) {
+		const candidateId = basename(name, RECORD_SUFFIX);
+		if (!EVENT_ID_PATTERN.test(candidateId)) continue;
+		try {
+			const record = await loadRecoveryRecordFile(candidateId);
+			if (isEvictableQuorumSucceededNotice(record)) {
+				evictableNotices.push(record);
+			}
+		} catch (error) {
+			if (error instanceof ExpiredRecoveryRecordError) {
+				if (await unlinkRegularRecordIfPresent(candidateId)) {
+					remainingCount -= 1;
+					mutated = true;
+				}
+			}
+		}
+	}
+
+	// Second pass: if still full, evict oldest quorum-succeeded permanent-rejection notices
+	// so one hostile relay cannot block future quorum-capable secret writes.
+	if (remainingCount >= maxRecords && evictableNotices.length > 0) {
+		evictableNotices.sort(
+			(a, b) =>
+				a.updatedAt - b.updatedAt ||
+				a.createdAt - b.createdAt ||
+				a.event.id.localeCompare(b.event.id),
+		);
+		for (const notice of evictableNotices) {
+			if (remainingCount < maxRecords) break;
+			if (await unlinkRegularRecordIfPresent(notice.event.id)) {
+				remainingCount -= 1;
+				mutated = true;
+			}
+		}
+	}
+
+	if (mutated) await syncDirectory();
+
+	if (remainingCount >= maxRecords) {
 		throw new RecoveryError(`Recovery storage is full (${maxRecords} records)`);
 	}
 }

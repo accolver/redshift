@@ -58,6 +58,20 @@ ${
 		`#!/bin/sh
 printf '%s\\n' "$*" >> "$GH_LOG"
 if [ "$1" = "api" ]; then
+  case "$2" in
+    *releases/tags/*)
+      printf '%s\\n' "\${GH_RELEASE_STATUS:-false false}"
+      exit 0
+      ;;
+    *git/ref/tags/*)
+      printf '%s\\n' "\${GH_TAG_REF:-commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}"
+      exit 0
+      ;;
+    *git/tags/*)
+      printf '%s\\n' 'commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+      exit 0
+      ;;
+  esac
   printf '%s\\n' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
   exit 0
 fi
@@ -156,5 +170,27 @@ describe('release installer integrity', () => {
 		expect(result.exitCode).not.toBe(0);
 		expect(result.output).toContain('Downloaded binary failed its smoke test');
 		expect(readFileSync(join(harness.installDir, 'redshift'), 'utf8')).toBe('existing-binary');
+	});
+
+	it('rejects withdrawn prerelease tags when REDSHIFT_VERSION is pinned', async () => {
+		const harness = createHarness(0);
+		const result = await runInstaller(harness, {
+			REDSHIFT_VERSION: 'v1.2.3',
+			GH_RELEASE_STATUS: 'false true',
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(result.output).toContain('Refusing to install draft or prerelease');
+	});
+
+	it('dereferences annotated tags via git/tags when resolving source digest', async () => {
+		const harness = createHarness(0);
+		const result = await runInstaller(harness, {
+			GH_TAG_REF: 'tag bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+		});
+		expect(result.exitCode).toBe(0);
+		const ghLog = readFileSync(harness.ghLog, 'utf8');
+		expect(ghLog).toContain('git/ref/tags/v1.2.3');
+		expect(ghLog).toContain('git/tags/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
+		expect(ghLog).toContain('--source-digest aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
 	});
 });

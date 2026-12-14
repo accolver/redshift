@@ -16,8 +16,13 @@ import {
 	compareSecretVersions,
 	createDTag,
 	getRedshiftSecretsFilter,
+	isNip44CryptoFailure,
+	isValidOuterGiftWrapShape,
+	normalizeSecretKey,
 	unwrapGiftWrap,
 	unwrapGiftWrapWithSigner,
+	validateSecretKey,
+	validateSecretValue,
 	wrapSecrets,
 	wrapSecretsWithSigner,
 } from '$lib/crypto';
@@ -47,7 +52,13 @@ import {
 	supportsEncryption,
 } from './auth.svelte';
 // signEvent is used in wrapSecretsForPublish to sign the NIP-59 seal
-import { eventStore, publishEvent, refreshRedshiftEvents } from './nostr.svelte';
+import {
+	eventStore,
+	getRelayIngestionHaltReason,
+	isRelayIngestionHalted,
+	publishEvent,
+	refreshRedshiftEvents,
+} from './nostr.svelte';
 
 /**
  * Secrets state using $state rune
@@ -113,11 +124,51 @@ let cachedEncryptFn: ((pubkey: string, plaintext: string) => Promise<string>) | 
 let cachedPrivateKey: Uint8Array | null = null;
 
 /**
+ * Active decryptor private key buffer tracked for guaranteed zeroing on unsubscribe/abort.
+ */
+let activeDecryptorKey: Uint8Array | null = null;
+
+/**
+ * Monotonic generation counter incremented on subscribe/unsubscribe to cancel in-flight async setup.
+ */
+let subscriptionGeneration = 0;
+
+/**
  * The pubkey and auth method that were active when credentials were cached.
  * Used to detect auth changes and invalidate stale cached credentials.
  */
 let cachedAuthPubkey: string | null = null;
 let cachedAuthMethod: string | null = null;
+
+function assertRelayIngestionActive(): void {
+	if (typeof isRelayIngestionHalted === 'function' && isRelayIngestionHalted()) {
+		const reason =
+			(typeof getRelayIngestionHaltReason === 'function' ? getRelayIngestionHaltReason() : null) ??
+			'Relay observation exceeded safety bounds; reconnect before modifying secrets.';
+		throw new Error(reason);
+	}
+}
+
+function zeroAndClearCachedCredentials(): void {
+	if (cachedPrivateKey) {
+		cachedPrivateKey.fill(0);
+	}
+	if (activeDecryptorKey && activeDecryptorKey !== cachedPrivateKey) {
+		activeDecryptorKey.fill(0);
+	}
+	cachedEncryptFn = null;
+	cachedPrivateKey = null;
+	activeDecryptorKey = null;
+	cachedAuthPubkey = null;
+	cachedAuthMethod = null;
+}
+
+function replaceCachedPrivateKey(nextKey: Uint8Array | null): void {
+	if (cachedPrivateKey && cachedPrivateKey !== nextKey) {
+		cachedPrivateKey.fill(0);
+	}
+	cachedPrivateKey = nextKey;
+}
 
 class RemoteSignerObservationError extends Error {
 	constructor(readonly originalError: unknown) {
@@ -137,23 +188,23 @@ export class SecretHistoryConflictError extends Error {
 }
 
 /**
- * Check if cached credentials are stale (auth changed since caching).
- * If stale, clears all cached credentials so they'll be re-initialized.
+ * Check if cached credentials are stale (auth disconnected or changed since caching).
+ * Unconditionally zeroes and clears any cached credentials when auth is disconnected
+ * or does not match the cached identity/method (even when cachedAuthPubkey is null).
  */
 function invalidateStaleCachedCredentials(): void {
 	const auth = getAuthState();
+	const hasCached =
+		cachedPrivateKey !== null ||
+		activeDecryptorKey !== null ||
+		cachedEncryptFn !== null ||
+		cachedAuthPubkey !== null ||
+		cachedAuthMethod !== null;
 	if (
-		cachedAuthPubkey !== null &&
-		(auth.pubkey !== cachedAuthPubkey || auth.method !== cachedAuthMethod)
+		hasCached &&
+		(!auth.isConnected || auth.pubkey !== cachedAuthPubkey || auth.method !== cachedAuthMethod)
 	) {
-		// Zero key material before releasing references
-		if (cachedPrivateKey) {
-			cachedPrivateKey.fill(0);
-		}
-		cachedEncryptFn = null;
-		cachedPrivateKey = null;
-		cachedAuthPubkey = null;
-		cachedAuthMethod = null;
+		zeroAndClearCachedCredentials();
 	}
 }
 
@@ -264,6 +315,15 @@ function switchEnvironmentFromCache(
 		sharedPipeline,
 	).subscribe({
 		next: (secrets) => {
+			if (typeof isRelayIngestionHalted === 'function' && isRelayIngestionHalted()) {
+				secretsState.secrets = [];
+				secretsState.isLoading = false;
+				secretsState.error =
+					(typeof getRelayIngestionHaltReason === 'function'
+						? getRelayIngestionHaltReason()
+						: null) ?? 'Relay ingestion halted';
+				return;
+			}
 			secretsState.secrets = secrets;
 			secretsState.isLoading = false;
 			secretsState.error = null;
@@ -286,6 +346,14 @@ function switchEnvironmentFromCache(
 		sharedPipeline,
 	).subscribe({
 		next: (observation) => {
+			if (typeof isRelayIngestionHalted === 'function' && isRelayIngestionHalted()) {
+				resetUnavailableHistory(
+					(typeof getRelayIngestionHaltReason === 'function'
+						? getRelayIngestionHaltReason()
+						: null) ?? 'Relay ingestion halted',
+				);
+				return;
+			}
 			secretHistoryState.observation = observation;
 			secretHistoryState.isLoading = false;
 			secretHistoryState.error = null;
@@ -338,8 +406,12 @@ function setupFreshSubscriptions(
 	secretHistoryState.restoreError = null;
 	secretHistoryState.conflict = null;
 
-	// If we have cached data for this env (but switching projects), use it immediately
-	if (hasCachedEnvData && allEnvSecretsState.has(environmentSlug)) {
+	// If switching to a different project, clear prior project's cross-env cache
+	// so single-environment projects never leak stale keys or values from another project.
+	if (!hasCachedEnvData) {
+		allEnvSecretsState = new Map();
+		missingSecretsState.missing = [];
+	} else if (allEnvSecretsState.has(environmentSlug)) {
 		secretsState.secrets = allEnvSecretsState.get(environmentSlug) ?? [];
 	}
 
@@ -356,6 +428,15 @@ function setupFreshSubscriptions(
 		sharedPipeline,
 	).subscribe({
 		next: (secrets) => {
+			if (typeof isRelayIngestionHalted === 'function' && isRelayIngestionHalted()) {
+				secretsState.secrets = [];
+				secretsState.isLoading = false;
+				secretsState.error =
+					(typeof getRelayIngestionHaltReason === 'function'
+						? getRelayIngestionHaltReason()
+						: null) ?? 'Relay ingestion halted';
+				return;
+			}
 			secretsState.secrets = secrets;
 			secretsState.isLoading = false;
 			secretsState.error = null;
@@ -379,6 +460,14 @@ function setupFreshSubscriptions(
 		sharedPipeline,
 	).subscribe({
 		next: (observation) => {
+			if (typeof isRelayIngestionHalted === 'function' && isRelayIngestionHalted()) {
+				resetUnavailableHistory(
+					(typeof getRelayIngestionHaltReason === 'function'
+						? getRelayIngestionHaltReason()
+						: null) ?? 'Relay ingestion halted',
+				);
+				return;
+			}
 			secretHistoryState.observation = observation;
 			secretHistoryState.isLoading = false;
 			secretHistoryState.error = null;
@@ -401,6 +490,12 @@ function setupFreshSubscriptions(
 			sharedPipeline,
 		).subscribe({
 			next: (envMap) => {
+				if (typeof isRelayIngestionHalted === 'function' && isRelayIngestionHalted()) {
+					allEnvSecretsState = new Map();
+					missingSecretsState.missing = [];
+					missingSecretsState.isLoading = false;
+					return;
+				}
 				allEnvSecretsState = envMap;
 				missingSecretsState.missing = calculateMissingSecrets(envMap, environmentSlug);
 				missingSecretsState.isLoading = false;
@@ -441,9 +536,12 @@ export async function subscribeToSecrets(
 	environmentSlug: string,
 	allEnvironmentSlugs?: string[],
 ): Promise<void> {
+	const generation = ++subscriptionGeneration;
 	const auth = getAuthState();
+	const expectedPubkey = auth.pubkey;
+	const expectedMethod = auth.method;
 
-	if (!auth.isConnected || !auth.pubkey) {
+	if (!auth.isConnected || !expectedPubkey) {
 		secretsState.secrets = [];
 		secretsState.error = 'Not authenticated';
 		resetUnavailableHistory('Not authenticated');
@@ -462,6 +560,21 @@ export async function subscribeToSecrets(
 	// Build the decryptor from auth method
 	const decryptor = await buildDecryptor();
 
+	// Guard across the async await: abort and zero key bytes if unsubscribed,
+	// superseded by a newer subscribe call, logged out, or switched accounts.
+	const currentAuth = getAuthState();
+	if (
+		generation !== subscriptionGeneration ||
+		!currentAuth.isConnected ||
+		currentAuth.pubkey !== expectedPubkey ||
+		currentAuth.method !== expectedMethod
+	) {
+		if (decryptor?.type === 'privateKey') {
+			decryptor.key.fill(0);
+		}
+		return;
+	}
+
 	if (!decryptor) {
 		secretsState.secrets = [];
 		secretsState.error = 'Could not initialize encryption. Please re-authenticate.';
@@ -469,11 +582,25 @@ export async function subscribeToSecrets(
 		return;
 	}
 
-	// Cache credentials for publishing, along with the auth identity.
-	cachedPrivateKey = await getPrivateKey();
+	// Zero any prior key buffers before replacing cached credentials.
+	// Reuse a single zeroable Uint8Array buffer for both decryptor and publish cache.
+	const nextPrivateKey = decryptor.type === 'privateKey' ? decryptor.key : null;
+	if (cachedPrivateKey && cachedPrivateKey !== nextPrivateKey) {
+		cachedPrivateKey.fill(0);
+	}
+	if (
+		activeDecryptorKey &&
+		activeDecryptorKey !== nextPrivateKey &&
+		activeDecryptorKey !== cachedPrivateKey
+	) {
+		activeDecryptorKey.fill(0);
+	}
+
+	cachedPrivateKey = nextPrivateKey;
+	activeDecryptorKey = nextPrivateKey;
 	cachedEncryptFn = getEncryptFn();
-	cachedAuthPubkey = auth.pubkey;
-	cachedAuthMethod = auth.method;
+	cachedAuthPubkey = expectedPubkey;
+	cachedAuthMethod = expectedMethod;
 
 	// Skip if already subscribed to the same project/environment
 	if (
@@ -507,9 +634,10 @@ export async function subscribeToSecrets(
 }
 
 /**
- * Unsubscribe from secrets
+ * Unsubscribe from secrets and clear plaintext state and key material
  */
 export function unsubscribeFromSecrets(): void {
+	subscriptionGeneration += 1;
 	if (subscription) {
 		subscription.unsubscribe();
 		subscription = null;
@@ -522,6 +650,14 @@ export function unsubscribeFromSecrets(): void {
 		historySubscription.unsubscribe();
 		historySubscription = null;
 	}
+	secretsState.secrets = [];
+	secretsState.isLoading = false;
+	secretsState.isSaving = false;
+	secretsState.error = null;
+	secretsState.saveError = null;
+	missingSecretsState.missing = [];
+	missingSecretsState.isLoading = false;
+	allEnvSecretsState = new Map();
 	secretHistoryState.observation = { versions: [], observedEvents: 0, truncated: false };
 	secretHistoryState.isLoading = false;
 	secretHistoryState.isRestoring = false;
@@ -531,14 +667,8 @@ export function unsubscribeFromSecrets(): void {
 	currentProjectSlug = null;
 	currentEnvironmentSlug = null;
 	currentEnvironmentSlugs = [];
-	// Zero key material before releasing references
-	if (cachedPrivateKey) {
-		cachedPrivateKey.fill(0);
-	}
-	cachedEncryptFn = null;
-	cachedPrivateKey = null;
-	cachedAuthPubkey = null;
-	cachedAuthMethod = null;
+	// Zero all key material before releasing references
+	zeroAndClearCachedCredentials();
 
 	// Clear the decryption cache when switching users/sessions
 	clearDecryptionCache();
@@ -549,18 +679,39 @@ export function unsubscribeFromSecrets(): void {
  */
 async function ensurePublishCredentials(): Promise<void> {
 	invalidateStaleCachedCredentials();
-	if (cachedPrivateKey || cachedEncryptFn) return;
-	cachedPrivateKey = await getPrivateKey();
-	cachedEncryptFn = getEncryptFn();
 	const auth = getAuthState();
-	cachedAuthPubkey = auth.pubkey;
-	cachedAuthMethod = auth.method;
+	if (!auth.isConnected || !auth.pubkey) {
+		zeroAndClearCachedCredentials();
+		throw new Error('Not authenticated');
+	}
+	if (cachedPrivateKey || cachedEncryptFn) return;
+
+	const generation = subscriptionGeneration;
+	const expectedPubkey = auth.pubkey;
+	const expectedMethod = auth.method;
+	const key = await getPrivateKey();
+	const currentAuth = getAuthState();
+	if (
+		generation !== subscriptionGeneration ||
+		!currentAuth.isConnected ||
+		currentAuth.pubkey !== expectedPubkey ||
+		currentAuth.method !== expectedMethod
+	) {
+		key?.fill(0);
+		throw new Error('Authentication session changed');
+	}
+
+	replaceCachedPrivateKey(key);
+	cachedEncryptFn = getEncryptFn();
+	cachedAuthPubkey = expectedPubkey;
+	cachedAuthMethod = expectedMethod;
 }
 
 async function observeLatestSecretVersion(dTag: string) {
+	assertRelayIngestionActive();
 	await ensurePublishCredentials();
 	const auth = getAuthState();
-	if (!auth.pubkey) throw new Error('Not authenticated');
+	if (!auth.isConnected || !auth.pubkey) throw new Error('Not authenticated');
 	const candidates = eventStore.database.getByFilters([getRedshiftSecretsFilter(auth.pubkey)]);
 	const bounded = boundRedshiftHistoryEvents(candidates);
 	if (bounded.truncated) {
@@ -568,6 +719,8 @@ async function observeLatestSecretVersion(dTag: string) {
 	}
 	let latest: { createdAt: number; eventId: string } | null = null;
 	for (const candidate of bounded.events) {
+		// Reject malformed or foreign-recipient kind-1059 events before calling signer.
+		if (!isValidOuterGiftWrapShape(candidate, auth.pubkey)) continue;
 		try {
 			const result = cachedPrivateKey
 				? unwrapGiftWrap(candidate, cachedPrivateKey)
@@ -577,8 +730,10 @@ async function observeLatestSecretVersion(dTag: string) {
 						try {
 							return await decrypt(pubkey, ciphertext);
 						} catch (error) {
-							// Every remote exception is uncertain. Shared crypto rejects malformed
-							// payload structure before invoking this callback.
+							// Deterministic NIP-44 crypto failures (e.g. Invalid MAC on an unsolicited
+							// kind-1059 event) must be skipped instead of blocking all secret writes.
+							if (isNip44CryptoFailure(error)) throw error;
+							// Transport, permission, timeout, and unknown signer errors still fail closed.
 							throw new RemoteSignerObservationError(error);
 						}
 					});
@@ -662,6 +817,7 @@ export async function publishSecretTombstone(
 	projectSlug: string,
 	environmentSlug: string,
 ): Promise<NostrEvent> {
+	assertRelayIngestionActive();
 	const dTag = createDTag(projectSlug, environmentSlug);
 	const event = await wrapSecretsForPublish({}, dTag);
 	await publishEvent(event, undefined, publicationContext(projectSlug, environmentSlug));
@@ -677,6 +833,7 @@ export async function restoreSecretHistoryVersion(
 	expectedCurrentEventId: string | null,
 	overwriteCurrent = false,
 ): Promise<NostrEvent | null> {
+	assertRelayIngestionActive();
 	if (!/^[0-9a-f]{64}$/.test(eventId)) throw new Error('Invalid history event ID');
 	if (expectedCurrentEventId !== null && !/^[0-9a-f]{64}$/.test(expectedCurrentEventId)) {
 		throw new Error('Invalid expected current history event ID');
@@ -735,6 +892,7 @@ export async function restoreSecretHistoryVersion(
  * Set a secret (add or update) using NIP-59 Gift Wrap
  */
 export async function setSecret(key: string, value: string): Promise<void> {
+	assertRelayIngestionActive();
 	if (!currentProjectSlug || !currentEnvironmentSlug) {
 		throw new Error('No project/environment selected');
 	}
@@ -746,9 +904,14 @@ export async function setSecret(key: string, value: string): Promise<void> {
 		throw new Error('Encryption not available. Please re-authenticate.');
 	}
 
-	const trimmedKey = key.trim().toUpperCase();
-	if (!trimmedKey) {
-		throw new Error('Secret key is required');
+	const trimmedKey = normalizeSecretKey(key);
+	const keyValidation = validateSecretKey(trimmedKey);
+	if (!keyValidation.valid) {
+		throw new Error(keyValidation.error ?? 'Invalid secret key');
+	}
+	const valueValidation = validateSecretValue(value);
+	if (!valueValidation.valid) {
+		throw new Error(valueValidation.error ?? 'Invalid secret value');
 	}
 
 	secretsState.isSaving = true;
@@ -792,6 +955,7 @@ export async function setSecretToMultipleEnvs(
 	value: string,
 	environmentSlugs: string[],
 ): Promise<void> {
+	assertRelayIngestionActive();
 	// Invalidate cached credentials if the auth identity has changed
 	invalidateStaleCachedCredentials();
 
@@ -799,9 +963,14 @@ export async function setSecretToMultipleEnvs(
 		throw new Error('Encryption not available. Please re-authenticate.');
 	}
 
-	const trimmedKey = key.trim().toUpperCase();
-	if (!trimmedKey) {
-		throw new Error('Secret key is required');
+	const trimmedKey = normalizeSecretKey(key);
+	const keyValidation = validateSecretKey(trimmedKey);
+	if (!keyValidation.valid) {
+		throw new Error(keyValidation.error ?? 'Invalid secret key');
+	}
+	const valueValidation = validateSecretValue(value);
+	if (!valueValidation.valid) {
+		throw new Error(valueValidation.error ?? 'Invalid secret value');
 	}
 
 	secretsState.isSaving = true;
@@ -855,6 +1024,7 @@ export async function setSecretToMultipleEnvs(
  * Delete a secret using NIP-59 Gift Wrap
  */
 export async function deleteSecret(key: string): Promise<void> {
+	assertRelayIngestionActive();
 	if (!currentProjectSlug || !currentEnvironmentSlug) {
 		throw new Error('No project/environment selected');
 	}

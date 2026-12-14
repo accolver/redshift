@@ -93,10 +93,15 @@ async function retryRecord(
 	json: boolean,
 ): Promise<void> {
 	const auth = await deps.requireCurrentAuth();
-	if (auth.pubkey !== record.ownerPubkey) {
-		throw new RecoveryError('Recovery record belongs to a different identity');
+	let manager: RecoveryManager;
+	try {
+		if (auth.pubkey !== record.ownerPubkey) {
+			throw new RecoveryError('Recovery record belongs to a different identity');
+		}
+		manager = deps.createManager(auth);
+	} finally {
+		auth.privateKey?.fill(0);
 	}
-	const manager = deps.createManager(auth);
 	try {
 		if (manager.getPublicKey() !== record.ownerPubkey) {
 			throw new RecoveryError('Authenticated recovery signer does not match the record owner');

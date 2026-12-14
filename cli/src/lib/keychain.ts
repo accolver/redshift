@@ -28,10 +28,22 @@ const memoryKeychain = new Map<string, string>();
 type TestKeychain = Record<string, string>;
 
 function isSourceTestRuntime() {
-	return (
-		process.env.NODE_ENV === 'test' &&
-		process.argv.some((argument) => /\.[cm]?[jt]s$/.test(argument))
-	);
+	if (process.env.NODE_ENV !== 'test' || process.env.REDSHIFT_ENABLE_TEST_OVERRIDES !== '1') {
+		return false;
+	}
+	// Never enable test keychain backends in compiled Bun binaries (/$bunfs/)
+	if (
+		typeof Bun !== 'undefined' &&
+		typeof Bun.main === 'string' &&
+		Bun.main.startsWith('/$bunfs/')
+	) {
+		return false;
+	}
+	const entry = process.argv[1] ?? '';
+	if (entry.startsWith('/$bunfs/')) {
+		return false;
+	}
+	return entry === 'test' || /\.[cm]?[jt]s$/.test(entry);
 }
 
 function useMemoryKeychain() {
@@ -52,21 +64,55 @@ function getTestKeychainFile() {
 }
 
 async function readTestFileKeychain(path: string): Promise<TestKeychain> {
-	const file = Bun.file(path);
-	if (!(await file.exists())) return {};
-	const value: unknown = await file.json();
-	if (typeof value !== 'object' || value === null || Array.isArray(value)) return {};
-	return value as TestKeychain;
+	const { constants } = await import('node:fs');
+	const { lstat, open } = await import('node:fs/promises');
+	const existing = await lstat(path).catch(() => null);
+	if (!existing) return {};
+	if (existing.isSymbolicLink() || !existing.isFile()) {
+		throw new Error('Test keychain file must be a regular file, not a symbolic link');
+	}
+	const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+	try {
+		const raw = await handle.readFile('utf8');
+		const value: unknown = JSON.parse(raw);
+		if (typeof value !== 'object' || value === null || Array.isArray(value)) return {};
+		return value as TestKeychain;
+	} finally {
+		await handle.close();
+	}
 }
 
 async function writeTestFileKeychain(path: string, credentials: TestKeychain) {
-	const { chmod, mkdir, rename } = await import('node:fs/promises');
-	const { dirname } = await import('node:path');
+	const { randomBytes } = await import('node:crypto');
+	const { constants } = await import('node:fs');
+	const { lstat, mkdir, open, rename, unlink } = await import('node:fs/promises');
+	const { basename, dirname, join } = await import('node:path');
 	await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-	const temporaryPath = `${path}.tmp-${process.pid}`;
-	await Bun.write(temporaryPath, JSON.stringify(credentials));
-	await chmod(temporaryPath, 0o600);
-	await rename(temporaryPath, path);
+	const existing = await lstat(path).catch(() => null);
+	if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
+		throw new Error('Test keychain file must be a regular file, not a symbolic link');
+	}
+	const temporaryPath = join(
+		dirname(path),
+		`.${basename(path)}.${randomBytes(8).toString('hex')}.tmp`,
+	);
+	let handle: Awaited<ReturnType<typeof open>> | null = null;
+	try {
+		handle = await open(
+			temporaryPath,
+			constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+			0o600,
+		);
+		await handle.chmod(0o600);
+		await handle.writeFile(JSON.stringify(credentials), 'utf8');
+		await handle.close();
+		handle = null;
+		await rename(temporaryPath, path);
+	} catch (error) {
+		if (handle) await handle.close().catch(() => {});
+		await unlink(temporaryPath).catch(() => {});
+		throw error;
+	}
 }
 
 async function setTestFileCredential(path: string, name: string, value?: string) {

@@ -88,7 +88,13 @@ if pgrep -f "$ROOT/node_modules/.bun/@cloudflare.*workerd" >/dev/null; then
 fi
 
 phase "Specification and working-tree integrity"
-bunx @fission-ai/openspec validate --all --strict
+if command -v openspec >/dev/null 2>&1; then
+  openspec validate --all --strict
+else
+  echo "ERROR: 'openspec' binary not found on PATH." >&2
+  echo "Install a verified pinned release (e.g. @fission-ai/openspec@2.4.1) instead of running unpinned remote packages." >&2
+  exit 1
+fi
 git diff --check
 
 phase "Production-readiness verification passed"

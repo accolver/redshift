@@ -40,10 +40,18 @@ const nearValidReadFilter = fc.record({
 });
 
 function readFiltersAllowed(filters: unknown, authenticatedPrincipal: string | undefined): boolean {
-	if (!authenticatedPrincipal || !Array.isArray(filters) || filters.length === 0) return false;
+	if (
+		!authenticatedPrincipal ||
+		!Array.isArray(filters) ||
+		filters.length === 0 ||
+		filters.length > 10
+	)
+		return false;
+	const allowedKeys = new Set(['kinds', '#p', '#t', 'since', 'until', 'limit', 'ids', 'authors']);
 	return filters.every((value) => {
 		if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
 		const filter = value as Record<string, unknown>;
+		if (Object.keys(filter).some((key) => !allowedKeys.has(key))) return false;
 		return (
 			Array.isArray(filter.kinds) &&
 			filter.kinds.length === 1 &&

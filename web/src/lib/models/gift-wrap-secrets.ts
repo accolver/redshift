@@ -73,6 +73,50 @@ export function clearDecryptionCache(): void {
 	pendingDecryptions.clear();
 }
 
+/**
+ * Evict specific event IDs (e.g. from a newly quarantined relay) from the decryption cache.
+ */
+export function evictDecryptionCacheIds(eventIds: readonly string[]): void {
+	if (eventIds.length === 0) return;
+	const idSet = new Set(eventIds);
+	for (const key of decryptionCache.keys()) {
+		const separator = key.indexOf(':');
+		if (separator !== -1 && idSet.has(key.slice(separator + 1))) {
+			decryptionCache.delete(key);
+		}
+	}
+	for (const key of pendingDecryptions.keys()) {
+		const separator = key.indexOf(':');
+		if (separator !== -1 && idSet.has(key.slice(separator + 1))) {
+			pendingDecryptions.delete(key);
+		}
+	}
+}
+
+/**
+ * Returns true if the event ID has already been unwrapped and cryptographically
+ * verified as an authentic owner-authored Redshift Gift Wrap for `ownerPubkey`.
+ */
+export function isVerifiedOwnerGiftWrap(ownerPubkey: string, eventId: string): boolean {
+	return decryptionCache.get(`${ownerPubkey}:${eventId}`) != null;
+}
+
+/**
+ * Record a verified owner-authored unwrap result in the bounded decryption cache.
+ */
+export function recordVerifiedOwnerGiftWrap(
+	ownerPubkey: string,
+	eventId: string,
+	result: UnwrapResult,
+): void {
+	const cacheKey = `${ownerPubkey}:${eventId}`;
+	if (!decryptionCache.has(cacheKey) && decryptionCache.size >= HISTORY_LIMITS.maxObservedEvents) {
+		const oldest = decryptionCache.keys().next().value;
+		if (oldest !== undefined) decryptionCache.delete(oldest);
+	}
+	decryptionCache.set(cacheKey, result);
+}
+
 class DecryptionSessionEndedError extends Error {
 	constructor() {
 		super('Decryption session ended');

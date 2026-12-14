@@ -2065,147 +2065,217 @@ function containsBlockedContent(event) {
   return false;
 }
 
-async function fetchRelays() {
+var ENABLE_NIP66_DISCOVERY = false;
+var TRUSTED_NIP66_MONITORS = /* @__PURE__ */ new Set([]);
+var MAX_DISCOVERED_RELAYS = 100;
+var HEX_64_LOWER = /^[0-9a-f]{64}$/;
+var HEX_128_LOWER = /^[0-9a-f]{128}$/;
+var HEX_EVEN_LOWER = /^(?:[0-9a-f]{2})+$/;
+
+function isCanonicalEvent(event) {
+  if (!event || typeof event !== "object") return false;
+  return (
+    typeof event.id === "string" &&
+    HEX_64_LOWER.test(event.id) &&
+    typeof event.pubkey === "string" &&
+    HEX_64_LOWER.test(event.pubkey) &&
+    typeof event.sig === "string" &&
+    HEX_128_LOWER.test(event.sig) &&
+    Number.isSafeInteger(event.kind) &&
+    event.kind >= 0 &&
+    Number.isSafeInteger(event.created_at) &&
+    event.created_at >= 0 &&
+    typeof event.content === "string" &&
+    Array.isArray(event.tags) &&
+    event.tags.every(
+      (tag) => Array.isArray(tag) && tag.every((part) => typeof part === "string")
+    )
+  );
+}
+
+function isPrivateOrRestrictedHost(hostname) {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (!host) return true;
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".arpa")
+  ) {
+    return true;
+  }
+  // Reject IPv6 literals or hostnames containing colons/brackets
+  if (host.includes(":") || host.startsWith("[") || host.endsWith("]")) {
+    return true;
+  }
+  // Reject IPv4 literals (including dotted-decimal, hex, octal, or single-integer forms)
+  if (/^[0-9.]+$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) {
+    return true;
+  }
+  const labels = host.split(".");
+  if (labels.length < 2) return true;
+  if (labels.every((part) => /^(?:0x[0-9a-f]+|0[0-7]*|[0-9]+)$/i.test(part))) {
+    return true;
+  }
+  return false;
+}
+
+function isSafePublicRelayUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return false;
   try {
-    const monitorPubkeys = await discoverMonitors();
-    const bootstrapRelays = [
-      "wss://relay.nostr.watch",
-      "wss://relaypag.es",
-      "wss://monitorlizard.nostr1.com",
-      "wss://relay.damus.io",
-      "wss://relay.nostr.band", 
-      "wss://relay.primal.net",
-    ];
-    
-    const onlineRelays = new Set();
-    const sixHoursAgo = Math.floor(Date.now() / 1000) - 21600;
-    const filters = [{
-      kinds: [30166],
-      since: sixHoursAgo,
-      limit: 5000
-    }];
-    
-    if (monitorPubkeys.length > 0) {
-      filters[0].authors = monitorPubkeys;
-    }
-    
-    const queryPromises = bootstrapRelays.map(async (relayUrl) => {
-      try {
-        const relayEvents = await queryRelay(relayUrl, filters);
-        relayEvents.forEach(event => {
-          const dTag = event.tags.find(tag => tag[0] === 'd');
-          if (dTag && dTag[1]) {
-            const relayUrl = dTag[1];
-            if (relayUrl.startsWith('wss://') || relayUrl.startsWith('ws://')) {
-              onlineRelays.add(relayUrl);
-            }
-          }
-        });
-      } catch (error) {
-        console.error(`Error querying relay ${relayUrl}:`, error);
-      }
-    });
-    
-    await Promise.all(queryPromises);
-    bootstrapRelays.forEach(relay => onlineRelays.add(relay));
-    
-    let relayList = Array.from(onlineRelays);
-    if (relayList.length < 50) {
-      const fallbackRelays = getFallbackRelays();
-      fallbackRelays.forEach(relay => onlineRelays.add(relay));
-      relayList = Array.from(onlineRelays);
-    }
-    
-    console.log(`Found ${relayList.length} total relays for blasting`);
-    return relayList;
-    
-  } catch (error) {
-    console.error("Error fetching relays via NIP-66:", error);
-    return getFallbackRelays();
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "wss:") return false;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
+    if (parsed.port !== "" && parsed.port !== "443") return false;
+    if (isPrivateOrRestrictedHost(parsed.hostname)) return false;
+    return true;
+  } catch {
+    return false;
   }
 }
 
-async function discoverMonitors() {
-  const knownMonitors = [];
-  const discoveredMonitors = new Set(knownMonitors);
-  
+async function fetchRelays() {
+  const cachedRelays = relayCache.get("discovered-relays");
+  if (Array.isArray(cachedRelays) && cachedRelays.length > 0) {
+    return cachedRelays;
+  }
+
+  const safeFallbackRelays = Array.from(
+    new Set(getFallbackRelays().filter((relayUrl) => isSafePublicRelayUrl(relayUrl)))
+  ).slice(0, MAX_DISCOVERED_RELAYS);
+
+  // Unauthenticated dynamic NIP-66 discovery is disabled by default to prevent SSRF / fan-out poisoning.
+  if (!ENABLE_NIP66_DISCOVERY || TRUSTED_NIP66_MONITORS.size === 0) {
+    relayCache.set("discovered-relays", safeFallbackRelays, 3e5);
+    return safeFallbackRelays;
+  }
+
   try {
+    const monitorPubkeys = await discoverMonitors();
+    if (monitorPubkeys.length === 0) {
+      relayCache.set("discovered-relays", safeFallbackRelays, 3e5);
+      return safeFallbackRelays;
+    }
+
     const bootstrapRelays = [
       "wss://relay.nostr.watch",
       "wss://relaypag.es",
       "wss://monitorlizard.nostr1.com",
       "wss://relay.damus.io",
       "wss://relay.nostr.band",
-      "wss://relay.primal.net"
-    ];
-    
-    const monitorFilters = [{
-      kinds: [10166],
-      limit: 100
+      "wss://relay.primal.net",
+    ].filter((relayUrl) => isSafePublicRelayUrl(relayUrl));
+
+    const onlineRelays = new Set(bootstrapRelays);
+    const sixHoursAgo = Math.floor(Date.now() / 1000) - 21600;
+    const filters = [{
+      kinds: [30166],
+      authors: monitorPubkeys,
+      since: sixHoursAgo,
+      limit: 500
     }];
-    
+
     const queryPromises = bootstrapRelays.map(async (relayUrl) => {
       try {
-        const events = await queryRelay(relayUrl, monitorFilters);
-        events.forEach(event => {
-          discoveredMonitors.add(event.pubkey);
-        });
+        const relayEvents = await queryRelay(relayUrl, filters, TRUSTED_NIP66_MONITORS);
+        for (const event of relayEvents) {
+          if (onlineRelays.size >= MAX_DISCOVERED_RELAYS) break;
+          const dTag = event.tags.find((tag) => tag[0] === "d");
+          if (dTag && dTag[1] && isSafePublicRelayUrl(dTag[1])) {
+            onlineRelays.add(new URL(dTag[1]).href);
+          }
+        }
       } catch (error) {
-        console.error(`Error discovering monitors from ${relayUrl}:`, error);
+        console.error(`Error querying relay ${relayUrl}:`, error);
       }
     });
-    
+
     await Promise.all(queryPromises);
+
+    if (onlineRelays.size < 50) {
+      for (const relay of safeFallbackRelays) {
+        if (onlineRelays.size >= MAX_DISCOVERED_RELAYS) break;
+        onlineRelays.add(relay);
+      }
+    }
+
+    const relayList = Array.from(onlineRelays).slice(0, MAX_DISCOVERED_RELAYS);
+    relayCache.set("discovered-relays", relayList, 3e5);
+    console.log(`Found ${relayList.length} total relays for blasting`);
+    return relayList;
+
   } catch (error) {
-    console.error("Error discovering monitors:", error);
+    console.error("Error fetching relays via NIP-66:", error);
+    return safeFallbackRelays;
   }
-  
-  return Array.from(discoveredMonitors);
 }
 
-async function queryRelay(relayUrl, filters) {
+async function discoverMonitors() {
+  return Array.from(TRUSTED_NIP66_MONITORS).filter((pk) => HEX_64_LOWER.test(pk));
+}
+
+async function queryRelay(relayUrl, filters, allowedAuthors) {
+  if (!isSafePublicRelayUrl(relayUrl)) {
+    return [];
+  }
   return new Promise((resolve) => {
     const events = [];
+    const pendingVerifications = [];
+    const MAX_QUERY_EVENTS = 200;
     let socket;
     let timeout;
-    
+    let settled = false;
+
     const cleanup = () => {
+      if (settled) return;
+      settled = true;
       if (timeout) clearTimeout(timeout);
       if (socket && socket.readyState === WebSocket.OPEN) {
         socket.close();
       }
-      resolve(events);
+      Promise.allSettled(pendingVerifications).then(() => resolve(events));
     };
-    
+
     timeout = setTimeout(cleanup, 5000);
-    
+
     try {
       socket = new WebSocket(relayUrl);
       const subId = Math.random().toString(36).substring(7);
-      
-      socket.addEventListener('open', () => {
-        const reqMessage = JSON.stringify(['REQ', subId, ...filters]);
+
+      socket.addEventListener("open", () => {
+        const reqMessage = JSON.stringify(["REQ", subId, ...filters]);
         socket.send(reqMessage);
       });
-      
-      socket.addEventListener('message', (event) => {
+
+      socket.addEventListener("message", (event) => {
         try {
           const message = JSON.parse(event.data);
           const messageType = message[0];
-          
-          if (messageType === 'EVENT' && message[1] === subId) {
-            events.push(message[2]);
-          } else if (messageType === 'EOSE' && message[1] === subId) {
+
+          if (messageType === "EVENT" && message[1] === subId) {
+            if (pendingVerifications.length >= MAX_QUERY_EVENTS) return;
+            const candidate = message[2];
+            if (!isCanonicalEvent(candidate)) return;
+            if (allowedAuthors && !allowedAuthors.has(candidate.pubkey)) return;
+            pendingVerifications.push(
+              verifyEventSignature(candidate).then((ok) => {
+                if (ok && events.length < MAX_QUERY_EVENTS) {
+                  events.push(candidate);
+                }
+              })
+            );
+          } else if (messageType === "EOSE" && message[1] === subId) {
             cleanup();
           }
         } catch (e) {
-          console.error('Error parsing message:', e);
+          console.error("Error parsing message:", e);
         }
       });
-      
-      socket.addEventListener('error', cleanup);
-      socket.addEventListener('close', cleanup);
-      
+
+      socket.addEventListener("error", cleanup);
+      socket.addEventListener("close", cleanup);
+
     } catch (error) {
       cleanup();
     }
@@ -2380,18 +2450,36 @@ var rateLimiter = class {
   }
   refill() {
     const now = Date.now();
-    const elapsedTime = now - this.lastRefillTime;
-    const tokensToAdd = Math.floor(elapsedTime * this.fillRate);
+    const elapsedTime = Math.max(0, now - this.lastRefillTime);
+    const tokensToAdd = elapsedTime * this.fillRate;
     this.tokens = Math.min(this.capacity, this.tokens + tokensToAdd);
     this.lastRefillTime = now;
   }
 };
 
-var pubkeyRateLimiter = new rateLimiter(10 / 6e4, 10);
+var MAX_TRACKED_PUBKEY_LIMITERS = 2048;
+var pubkeyRateLimiters = new Map();
+function getPubkeyRateLimiter(pubkey) {
+  const existing = pubkeyRateLimiters.get(pubkey);
+  if (existing) {
+    pubkeyRateLimiters.delete(pubkey);
+    pubkeyRateLimiters.set(pubkey, existing);
+    return existing;
+  }
+  while (pubkeyRateLimiters.size >= MAX_TRACKED_PUBKEY_LIMITERS) {
+    const oldest = pubkeyRateLimiters.keys().next().value;
+    if (oldest === undefined) break;
+    pubkeyRateLimiters.delete(oldest);
+  }
+  const limiter = new rateLimiter(10 / 6e4, 10);
+  pubkeyRateLimiters.set(pubkey, limiter);
+  return limiter;
+}
 var excludedRateLimitKinds = [];
 
 async function handleWebSocket(event, request) {
   const { 0: client, 1: server } = new WebSocketPair();
+  const connectionRateLimiter = new rateLimiter(20 / 6e4, 20);
   server.accept();
   server.addEventListener("message", async (messageEvent) => {
     event.waitUntil(
@@ -2401,7 +2489,7 @@ async function handleWebSocket(event, request) {
           const messageType = message[0];
           switch (messageType) {
             case "EVENT":
-              await processEvent(message[1], server);
+              await processEvent(message[1], server, connectionRateLimiter);
               break;
             case "REQ":
               await processReq(message, server);
@@ -2429,36 +2517,67 @@ async function handleWebSocket(event, request) {
   });
 }
 
-async function processEvent(event, server) {
+async function processEvent(event, server, connectionRateLimiter) {
+  const safeEventId = event && typeof event.id === "string" ? event.id : "";
   try {
-    if (!excludedRateLimitKinds.includes(event.kind)) {
-      if (!pubkeyRateLimiter.removeToken()) {
-        sendOK(server, event.id, false, "Rate limit exceeded. Please try again later.");
-        return;
-      }
+    // Separate per-connection pre-auth rate limiter so invalid frames cannot starve other users
+    if (connectionRateLimiter && !connectionRateLimiter.removeToken()) {
+      sendOK(server, safeEventId, false, "rate-limited: connection rate limit exceeded.");
+      return;
     }
+
+    // Strict canonical lowercase hex and integer validation before policy checks or verification
+    if (!isCanonicalEvent(event)) {
+      sendOK(server, safeEventId, false, "invalid: malformed or non-canonical event.");
+      return;
+    }
+
+    if (!isPubkeyAllowed(event.pubkey)) {
+      sendOK(server, event.id, false, "blocked: the pubkey is not allowed.");
+      return;
+    }
+    if (!isEventKindAllowed(event.kind)) {
+      sendOK(server, event.id, false, `blocked: event kind ${event.kind} is not allowed.`);
+      return;
+    }
+    if (containsBlockedContent(event)) {
+      sendOK(server, event.id, false, "blocked: the event contains blocked content.");
+      return;
+    }
+
     const cacheKey = `event:${event.id}`;
     const cachedEvent = relayCache.get(cacheKey);
     if (cachedEvent) {
       sendOK(server, event.id, false, "Duplicate. Event dropped.");
       return;
     }
+
     const isValidSignature = await verifyEventSignature(event);
-    if (isValidSignature) {
-      relayCache.set(cacheKey, event);
-      sendOK(server, event.id, true, "Event received successfully for processing.");
-      const relays = await fetchRelays();
-      if (relays.length > 0) {
-        await blastEventToRelays(event, server, relays);
-      } else {
-        sendError(server, "No relays available.");
-      }
-    } else {
+    if (!isValidSignature) {
       sendOK(server, event.id, false, "Invalid: signature verification failed.");
+      return;
+    }
+
+    // Per-verified-pubkey rate limiter consumed only after signature verification
+    if (!excludedRateLimitKinds.includes(event.kind)) {
+      const limiter = getPubkeyRateLimiter(event.pubkey);
+      if (!limiter.removeToken()) {
+        sendOK(server, event.id, false, "Rate limit exceeded. Please try again later.");
+        return;
+      }
+    }
+
+    relayCache.set(cacheKey, event);
+    sendOK(server, event.id, true, "Event received successfully for processing.");
+    const relays = await fetchRelays();
+    if (relays.length > 0) {
+      await blastEventToRelays(event, server, relays);
+    } else {
+      sendError(server, "No relays available.");
     }
   } catch (error) {
     console.error("Error in EVENT processing:", error);
-    sendOK(server, event.id, false, `Error: EVENT processing failed - ${error.message}`);
+    sendOK(server, safeEventId, false, `Error: EVENT processing failed - ${error.message}`);
   }
 }
 
@@ -2544,6 +2663,9 @@ async function blastEventToRelays(event, server, relays) {
 }
 
 async function blastToSingleRelay(event, relayUrl) {
+  if (!isSafePublicRelayUrl(relayUrl)) {
+    return false;
+  }
   return new Promise((resolve) => {
     let socket;
     let isResolved = false;
@@ -2611,6 +2733,9 @@ async function blastToSingleRelay(event, relayUrl) {
 
 async function verifyEventSignature(event) {
   try {
+    if (!isCanonicalEvent(event)) {
+      return false;
+    }
     const signatureBytes = hexToBytes2(event.sig);
     const serializedEventData = serializeEventForSigning(event);
     const messageHashBuffer = await crypto.subtle.digest(
@@ -2618,6 +2743,10 @@ async function verifyEventSignature(event) {
       new TextEncoder().encode(serializedEventData)
     );
     const messageHash = new Uint8Array(messageHashBuffer);
+    const computedId = Array.from(messageHash, (b) => b.toString(16).padStart(2, "0")).join("");
+    if (computedId !== event.id) {
+      return false;
+    }
     const publicKeyBytes = hexToBytes2(event.pubkey);
     const signatureIsValid = schnorr.verify(signatureBytes, messageHash, publicKeyBytes);
     return signatureIsValid;
@@ -2640,10 +2769,12 @@ function serializeEventForSigning(event) {
 }
 
 function hexToBytes2(hexString) {
-  if (hexString.length % 2 !== 0) throw new Error("Invalid hex string");
+  if (typeof hexString !== "string" || !HEX_EVEN_LOWER.test(hexString)) {
+    throw new Error("Invalid canonical lowercase hex string");
+  }
   const bytes2 = new Uint8Array(hexString.length / 2);
   for (let i = 0; i < bytes2.length; i++) {
-    bytes2[i] = parseInt(hexString.substr(i * 2, 2), 16);
+    bytes2[i] = parseInt(hexString.slice(i * 2, i * 2 + 2), 16);
   }
   return bytes2;
 }

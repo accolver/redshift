@@ -1,3 +1,4 @@
+import { validateSecretKey } from '@redshift/crypto';
 import fc from 'fast-check';
 import { parse as parseYamlDocument } from 'yaml';
 import { describe, expect, it } from 'vitest';
@@ -16,7 +17,9 @@ import { fuzzyMatch, matchScore, searchAndSort } from '$lib/utils/search';
 import type { Secret } from '$lib/types/nostr';
 import { fuzzParameters, syntheticString } from '../../../tests/helpers/fuzz';
 
-const secretKey = fc.stringMatching(/^[A-Z_][A-Z0-9_]{0,31}$/);
+const secretKey = fc
+	.stringMatching(/^[A-Z_][A-Z0-9_]{0,31}$/)
+	.filter((key) => validateSecretKey(key).valid);
 const secretValue = syntheticString({ maxLength: 128, allowNul: false });
 const secrets = fc.uniqueArray(fc.record({ key: secretKey, value: secretValue }), {
 	maxLength: 20,
@@ -124,7 +127,7 @@ describe('web property tests', () => {
 				expect(parseYamlDocument(yaml || '{}')).toEqual(
 					Object.fromEntries(values.map(({ key, value }) => [key, value])),
 				);
-				expect(parseCsv(exportToCsv(values))).toEqual(values);
+				expect(parseCsv(exportToCsv(values, { neutralizeFormulas: false }))).toEqual(values);
 			}),
 			fuzzParameters('web secret export round trips'),
 		);

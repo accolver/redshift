@@ -15,7 +15,7 @@ import {
 	getPublicKey,
 	verifyEvent,
 } from 'nostr-tools/pure';
-import { MAX_RELAY_CONTENT_LENGTH, measureRelayEvent } from './relay-budget.js';
+import { RelayObservationLimitError, measureRelayEvent } from './relay-budget.js';
 import type {
 	GiftWrapResult,
 	NostrEvent,
@@ -30,7 +30,7 @@ const TWO_DAYS_SECONDS = 2 * 24 * 60 * 60;
 export const MAX_RUMOR_FUTURE_SKEW_SECONDS = 300;
 const CANONICAL_PUBKEY = /^[0-9a-f]{64}$/;
 
-export const MAX_NIP44_CIPHERTEXT_LENGTH = MAX_RELAY_CONTENT_LENGTH;
+export const MAX_NIP44_CIPHERTEXT_LENGTH = 128 * 1024;
 
 const SIGNER_UNCERTAINTY_PATTERNS = [
 	/\btransport\b/i,
@@ -236,6 +236,9 @@ function resolveNow(options?: UnwrapOptions) {
 export function validateGiftWrapEnvelope(giftWrap: NostrEvent, expectedAuthor: string): void {
 	assertCanonicalPubkey(expectedAuthor, 'expected author');
 	measureRelayEvent(giftWrap);
+	if (giftWrap.content.length > MAX_NIP44_CIPHERTEXT_LENGTH) {
+		throw new RelayObservationLimitError();
+	}
 	if (giftWrap.kind !== NostrKinds.GIFT_WRAP) {
 		throw new Error(`Invalid gift wrap event: expected kind ${NostrKinds.GIFT_WRAP}`);
 	}

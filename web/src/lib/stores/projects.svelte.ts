@@ -11,7 +11,14 @@ import {
 import type { Environment, Project, ProjectsState } from '$lib/types/nostr';
 import type { Subscription } from 'rxjs';
 import { getAuthState, signEvent } from './auth.svelte';
-import { REDSHIFT_KIND, eventStore, getProjectDTag, publishEvent } from './nostr.svelte';
+import {
+	REDSHIFT_KIND,
+	eventStore,
+	getProjectDTag,
+	getRelayIngestionHaltReason,
+	isRelayIngestionHalted,
+	publishEvent,
+} from './nostr.svelte';
 import { publishSecretTombstone } from './secrets.svelte';
 
 /**
@@ -32,6 +39,15 @@ let projectsState = $state<ProjectsState>({
 
 // Track active subscription
 let subscription: Subscription | null = null;
+
+function assertRelayIngestionActive(): void {
+	if (typeof isRelayIngestionHalted === 'function' && isRelayIngestionHalted()) {
+		const reason =
+			(typeof getRelayIngestionHaltReason === 'function' ? getRelayIngestionHaltReason() : null) ??
+			'Relay observation exceeded safety bounds; reconnect before modifying projects.';
+		throw new Error(reason);
+	}
+}
 
 /**
  * Get current projects state (reactive)
@@ -70,6 +86,15 @@ export function subscribeToProjects(): void {
 	// Subscribe to ProjectsModel from EventStore
 	subscription = ProjectsModel(eventStore, auth.pubkey).subscribe({
 		next: (projects) => {
+			if (typeof isRelayIngestionHalted === 'function' && isRelayIngestionHalted()) {
+				projectsState.projects = [];
+				projectsState.isLoading = false;
+				projectsState.error =
+					(typeof getRelayIngestionHaltReason === 'function'
+						? getRelayIngestionHaltReason()
+						: null) ?? 'Relay ingestion halted';
+				return;
+			}
 			projectsState.projects = projects;
 			projectsState.isLoading = false;
 			projectsState.error = null;
@@ -99,6 +124,7 @@ export function unsubscribeFromProjects(): void {
  * @param displayName - Human-readable display name
  */
 export async function createProject(slug: string, displayName: string): Promise<Project> {
+	assertRelayIngestionActive();
 	const normalizedSlug = normalizeSlug(slug);
 	const trimmedDisplayName = displayName.trim();
 
@@ -171,6 +197,7 @@ function nextProjectTimestamp(projectId: string, pubkey: string) {
  * also authored that metadata event. Historical Gift Wrap ciphertext is not erased.
  */
 export async function deleteProject(id: string): Promise<void> {
+	assertRelayIngestionActive();
 	const project = getProjectById(id);
 
 	if (!project) {
@@ -189,12 +216,27 @@ export async function deleteProject(id: string): Promise<void> {
 
 	const dTag = getProjectDTag(id);
 
-	// Publish an owner-authored metadata tombstone.
+	// Capture only pre-deletion, non-tombstone project event IDs so NIP-09
+	// cleanup never deletes the NIP-33 tombstone itself on honest relays.
+	const existingEvents = eventStore.database.getByFilters([
+		{ kinds: [REDSHIFT_KIND], authors: [auth.pubkey], '#d': [dTag] },
+	]);
+	const priorEventIds = [
+		...new Set(
+			existingEvents
+				.filter((event) => !event.tags.some((tag) => tag[0] === 'deleted' && tag[1] === 'true'))
+				.map((event) => event.id),
+		),
+	];
+
+	// Publish an owner-authored metadata tombstone with a strictly newer timestamp.
 	// This overwrites the existing project event on relays that support NIP-33
-	// (parameterized replaceable events), effectively clearing the project data.
+	// (parameterized replaceable events), effectively superseding stale copies.
+	const now = Math.floor(Date.now() / 1000);
+	const tombstoneCreatedAt = Math.max(nextProjectTimestamp(id, auth.pubkey), now + 1);
 	const tombstoneEvent = {
 		kind: REDSHIFT_KIND,
-		created_at: nextProjectTimestamp(id, auth.pubkey),
+		created_at: tombstoneCreatedAt,
 		tags: [
 			['d', dTag],
 			['deleted', 'true'],
@@ -208,22 +250,24 @@ export async function deleteProject(id: string): Promise<void> {
 		project: project.slug,
 	});
 
-	// NIP-09 is valid only for this owner-authored project metadata address.
-	const deletionEvent = {
-		kind: NostrKinds.DELETION,
-		created_at: Math.floor(Date.now() / 1000),
-		tags: [
-			['a', `${REDSHIFT_KIND}:${auth.pubkey}:${dTag}`],
-			['k', String(REDSHIFT_KIND)],
-		],
-		content: 'Project deleted',
-	};
+	// Publish NIP-09 deletion targeting ONLY the specific prior non-tombstone event IDs
+	// (never an 'a' coordinate tag and never created_at >= tombstone.created_at) so
+	// honest NIP-09 relays retain the newer NIP-33 tombstone.
+	const targetEventIds = priorEventIds.filter((eventId) => eventId !== signedTombstone.id);
+	if (targetEventIds.length > 0) {
+		const deletionEvent = {
+			kind: NostrKinds.DELETION,
+			created_at: Math.min(now, tombstoneCreatedAt - 1),
+			tags: [...targetEventIds.map((eventId) => ['e', eventId]), ['k', String(REDSHIFT_KIND)]],
+			content: 'Project deleted',
+		};
 
-	const signedDeletion = await signEvent(deletionEvent);
-	await publishEvent(signedDeletion, undefined, {
-		ownerPubkey: auth.pubkey,
-		project: project.slug,
-	});
+		const signedDeletion = await signEvent(deletionEvent);
+		await publishEvent(signedDeletion, undefined, {
+			ownerPubkey: auth.pubkey,
+			project: project.slug,
+		});
+	}
 
 	// Remove local state only after every required publication reached quorum.
 	projectsState.projects = projectsState.projects.filter((p) => p.id !== id);
@@ -237,6 +281,7 @@ export async function updateProject(
 	id: string,
 	updates: Partial<Pick<Project, 'displayName'>>,
 ): Promise<Project> {
+	assertRelayIngestionActive();
 	const project = getProjectById(id);
 
 	if (!project) {
@@ -287,6 +332,7 @@ export async function addEnvironment(
 	slug: string,
 	name: string,
 ): Promise<Environment> {
+	assertRelayIngestionActive();
 	const project = getProjectById(projectId);
 
 	if (!project) {
@@ -352,6 +398,7 @@ export async function addEnvironment(
  * Delete an environment from a project
  */
 export async function deleteEnvironment(projectId: string, slug: string): Promise<void> {
+	assertRelayIngestionActive();
 	const project = getProjectById(projectId);
 
 	if (!project) {

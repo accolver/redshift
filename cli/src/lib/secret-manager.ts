@@ -5,6 +5,7 @@
  * L4: Integration-Contractor - NIP-59 protocol compliance
  */
 
+import { isReservedSecretKey, validateSecretKey } from '@redshift/crypto';
 import type { EventTemplate, VerifiedEvent } from 'nostr-tools/core';
 import { finalizeEvent, getPublicKey } from 'nostr-tools/pure';
 import {
@@ -189,8 +190,10 @@ export class SecretManager {
 			this.pool.close();
 			this.pool = null;
 		}
+		this.clearCache();
 		if (this.privateKey) {
 			this.privateKey.fill(0);
+			this.privateKey = null;
 		}
 		if (this.signer?.close) {
 			await this.signer.close();
@@ -498,14 +501,27 @@ export class SecretManager {
 		return this.pool.publishTo(relays, event, Math.max(1, relays.length));
 	}
 
-	async deleteSecrets(projectId: string, environment: string): Promise<NostrEvent> {
+	async deleteSecrets(
+		projectId: string,
+		environment: string,
+		options?: WrapOptions,
+	): Promise<NostrEvent> {
 		if (!this.pool) {
 			throw new NotConnectedError();
 		}
 		this.lastPublication = null;
 
 		const dTag = createDTag(projectId, environment);
-		const { event } = await this.wrapSecrets({}, dTag);
+		let wrapOptions = options;
+		if (wrapOptions?.createdAt === undefined) {
+			const states = await this.fetchAllSecretStates();
+			const observed = states.get(dTag);
+			wrapOptions = {
+				...wrapOptions,
+				createdAt: getNextSecretTimestamp(observed?.createdAt),
+			};
+		}
+		const { event } = await this.wrapSecrets({}, dTag, wrapOptions);
 		await this.publishWithRecovery(event, projectId, environment);
 		return event;
 	}
@@ -571,57 +587,17 @@ export class SecretManager {
  * @returns New environment object with secrets injected
  */
 const REDSHIFT_AUTH_VARIABLES = new Set(['REDSHIFT_NSEC', 'REDSHIFT_BUNKER']);
-const BLOCKED_CHILD_SECRET_NAMES = new Set([
-	...REDSHIFT_AUTH_VARIABLES,
-	'NODE_OPTIONS',
-	'NODE_PATH',
-	'NODE_EXTRA_CA_CERTS',
-	'BUN_OPTIONS',
-	'DENO_DIR',
-	'PYTHONPATH',
-	'PYTHONHOME',
-	'PYTHONSTARTUP',
-	'PYTHONUSERBASE',
-	'PYTHONWARNINGS',
-	'RUBYOPT',
-	'RUBYLIB',
-	'BASH_ENV',
-	'ENV',
-	'IFS',
-	'SHELLOPTS',
-	'PS4',
-	'ZDOTDIR',
-	'CDPATH',
-	'PROMPT_COMMAND',
-	'LD_PRELOAD',
-	'LD_LIBRARY_PATH',
-	'LD_AUDIT',
-	'LD_DEBUG',
-	'LD_CONFIG',
-	'GLIBC_TUNABLES',
-	'GCONV_PATH',
-	'DYLD_INSERT_LIBRARIES',
-	'DYLD_LIBRARY_PATH',
-	'DYLD_FRAMEWORK_PATH',
-	'DYLD_FORCE_FLAT_NAMESPACE',
-	'DYLD_SHARED_CACHE_DIR',
-	'PERL5OPT',
-	'PERL5LIB',
-	'JAVA_TOOL_OPTIONS',
-	'_JAVA_OPTIONS',
-	'JDK_JAVA_OPTIONS',
-	'GIT_SSH_COMMAND',
-	'GIT_EXEC_PATH',
-	'COMSPEC',
-	'PATHEXT',
-]);
 
 export function validateInjectableSecretName(key: string): void {
 	const canonicalKey = key.toUpperCase();
-	if (BLOCKED_CHILD_SECRET_NAMES.has(canonicalKey) || canonicalKey.startsWith('BASH_FUNC_')) {
+	if (isReservedSecretKey(key)) {
 		throw new ValidationError(
 			`Secret "${key}" is not allowed because ${canonicalKey} can expose Redshift authentication or alter runtime startup`,
 		);
+	}
+	const result = validateSecretKey(key);
+	if (!result.valid) {
+		throw new ValidationError(`Secret "${key}" is not allowed: ${result.error}`);
 	}
 }
 

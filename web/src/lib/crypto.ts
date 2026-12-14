@@ -37,6 +37,15 @@ export {
 	parseDTag,
 	NostrKinds,
 	REDSHIFT_TYPE_TAG,
+	// Shared validation & SSRF helpers
+	RESERVED_SECRET_KEYS,
+	isReservedSecretKey,
+	normalizeSecretKey,
+	validateEnvironmentSlug,
+	validateSecretKey,
+	validateSecretValue,
+	isLocalhostHostname,
+	isPrivateOrLinkLocalIpLiteral,
 	// Signer-based functions (for NIP-07/NIP-46)
 	wrapSecretsWithSigner,
 	unwrapGiftWrapWithSigner,

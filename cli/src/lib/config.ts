@@ -11,15 +11,17 @@ import {
 	chmodSync,
 	closeSync,
 	existsSync,
+	fstatSync,
 	lstatSync,
 	mkdirSync,
 	openSync,
+	readFileSync,
 	renameSync,
 	unlinkSync,
 	writeSync,
 } from 'node:fs';
 import { join } from 'node:path';
-import { DEFAULT_RELAYS } from '@redshift/crypto';
+import { DEFAULT_RELAYS, isPrivateOrLinkLocalIpLiteral } from '@redshift/crypto';
 import { generateSecretKey } from 'nostr-tools/pure';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import { validateNsec } from './crypto';
@@ -82,10 +84,43 @@ export interface AuthResult {
 
 const CONFIG_FILE = 'config.json';
 const PROJECT_CONFIG_FILE = 'redshift.yaml';
+const MAX_PROJECT_CONFIG_BYTES = 64 * 1024;
 const MAX_RELAY_URLS = 16;
 const REDACTED = '[REDACTED]';
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f-\u009f]/;
+const ANSI_AND_CONTROL_PATTERN =
+	/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\u0000-\u001f\u007f-\u009f]/g;
 
-export function normalizeRelayUrls(relays: string[], source = 'relay configuration'): string[] {
+function stripControlChars(value: string): string {
+	return value.replace(ANSI_AND_CONTROL_PATTERN, '');
+}
+
+function redactBunkerErrorMessage(error: unknown): string {
+	const raw = error instanceof Error ? error.message : String(error);
+	return stripControlChars(raw)
+		.replace(/(bunker:\/\/[^?\s"']+)\?[^\s"']+/gi, '$1?[REDACTED]')
+		.replace(/([?&]secret=)[^&\s"']+/gi, '$1[REDACTED]');
+}
+
+function isEnoent(error: unknown): boolean {
+	return Boolean(
+		error &&
+			typeof error === 'object' &&
+			'code' in error &&
+			(error as { code?: unknown }).code === 'ENOENT',
+	);
+}
+
+export interface NormalizeRelayUrlsOptions {
+	allowPrivateOrLoopback?: boolean;
+}
+
+export function normalizeRelayUrls(
+	relays: string[],
+	source = 'relay configuration',
+	options: NormalizeRelayUrlsOptions = {},
+): string[] {
+	const { allowPrivateOrLoopback = true } = options;
 	if (relays.length === 0) {
 		throw new ConfigError(`${source} must contain at least one relay URL`);
 	}
@@ -95,14 +130,36 @@ export function normalizeRelayUrls(relays: string[], source = 'relay configurati
 
 	const normalized = new Set<string>();
 	for (const relay of relays) {
+		if (typeof relay !== 'string') {
+			throw new ConfigError(`Invalid ${source} URL: expected a string`);
+		}
+		if (CONTROL_CHAR_PATTERN.test(relay)) {
+			throw new ConfigError(`Invalid ${source} URL: control characters are not allowed`);
+		}
 		const trimmed = relay.trim();
 		const validation = validateRelayUrl(trimmed);
 		if (!validation.valid) {
-			throw new ConfigError(`Invalid ${source} URL "${relay}": ${validation.error}`);
+			throw new ConfigError(
+				`Invalid ${source} URL "${stripControlChars(relay)}": ${validation.error}`,
+			);
 		}
 		const parsed = new URL(trimmed);
 		if (parsed.username || parsed.password) {
-			throw new ConfigError(`Invalid ${source} URL "${relay}": credentials are not allowed`);
+			throw new ConfigError(
+				`Invalid ${source} URL "${stripControlChars(relay)}": credentials are not allowed`,
+			);
+		}
+		if (!allowPrivateOrLoopback) {
+			if (parsed.protocol !== 'wss:') {
+				throw new ConfigError(
+					`Invalid ${source} URL "${stripControlChars(relay)}": untrusted project relays must use wss://`,
+				);
+			}
+			if (isPrivateOrLinkLocalIpLiteral(parsed.hostname)) {
+				throw new ConfigError(
+					`Invalid ${source} URL "${stripControlChars(relay)}": private, link-local, and loopback relay targets are not allowed in project config`,
+				);
+			}
 		}
 		normalized.add(parsed.href);
 	}
@@ -268,6 +325,9 @@ function withoutLegacyBunkerSecrets(config: Config): Config {
 }
 
 async function resolveStoredNsec(config: Config): Promise<PrivateKeyResult | null> {
+	if (config.authMethod && config.authMethod !== 'nsec') {
+		return null;
+	}
 	const keychainNsec = await getNsecFromKeychain();
 	if (keychainNsec && validateNsec(keychainNsec)) {
 		if (config.nsec) await writeConfig(withoutLegacyNsec(config));
@@ -305,6 +365,20 @@ export async function getPrivateKey(): Promise<PrivateKeyResult | null> {
  */
 export async function saveProjectConfig(projectDir: string, config: RedshiftConfig): Promise<void> {
 	const configPath = join(projectDir, PROJECT_CONFIG_FILE);
+	try {
+		const existing = lstatSync(configPath);
+		if (existing.isSymbolicLink() || !existing.isFile()) {
+			throw new ConfigError(
+				'Project config must be a regular file, not a symbolic link',
+				configPath,
+			);
+		}
+	} catch (error) {
+		if (!isEnoent(error)) {
+			if (error instanceof ConfigError) throw error;
+			throw new ConfigError('Failed to inspect project config path', configPath);
+		}
+	}
 	const projectValidation = validateProjectId(config.project);
 	if (!projectValidation.valid) {
 		throw new ConfigError(`Invalid project config: ${projectValidation.error}`, configPath);
@@ -315,10 +389,43 @@ export async function saveProjectConfig(projectDir: string, config: RedshiftConf
 	}
 	const validated: RedshiftConfig = {
 		...config,
-		...(config.relays ? { relays: normalizeRelayUrls(config.relays, 'project relay') } : {}),
+		...(config.relays
+			? {
+					relays: normalizeRelayUrls(config.relays, 'project relay', {
+						allowPrivateOrLoopback: false,
+					}),
+				}
+			: {}),
 	};
 	const yaml = stringifyYaml(validated);
-	await Bun.write(configPath, yaml);
+	const tmpPath = join(projectDir, `.${PROJECT_CONFIG_FILE}.${randomBytes(8).toString('hex')}.tmp`);
+	const fd = openSync(
+		tmpPath,
+		constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+		0o644,
+	);
+	try {
+		writeSync(fd, yaml, undefined, 'utf8');
+	} catch (error) {
+		closeSync(fd);
+		try {
+			unlinkSync(tmpPath);
+		} catch {
+			// Ignore cleanup failure
+		}
+		throw error;
+	}
+	closeSync(fd);
+	try {
+		renameSync(tmpPath, configPath);
+	} catch (error) {
+		try {
+			unlinkSync(tmpPath);
+		} catch {
+			// Ignore cleanup failure
+		}
+		throw error;
+	}
 }
 
 /**
@@ -328,14 +435,62 @@ export async function saveProjectConfig(projectDir: string, config: RedshiftConf
 export async function loadProjectConfig(projectDir: string): Promise<RedshiftConfig | null> {
 	const configPath = join(projectDir, PROJECT_CONFIG_FILE);
 
-	if (!existsSync(configPath)) {
-		return null;
+	let stats: ReturnType<typeof lstatSync>;
+	try {
+		stats = lstatSync(configPath);
+	} catch (error) {
+		if (isEnoent(error)) return null;
+		throw new ConfigError('Failed to inspect project config', configPath);
 	}
 
-	const file = Bun.file(configPath);
-	const content = await file.text();
-	const parsed = parseYaml(content);
-	if (typeof parsed !== 'object' || parsed === null) {
+	if (stats.isSymbolicLink() || !stats.isFile()) {
+		throw new ConfigError('Project config must be a regular file, not a symbolic link', configPath);
+	}
+	if (stats.size > MAX_PROJECT_CONFIG_BYTES) {
+		throw new ConfigError(
+			`Project config exceeds maximum allowed size (${MAX_PROJECT_CONFIG_BYTES} bytes)`,
+			configPath,
+		);
+	}
+
+	let content: string;
+	let fd: number | null = null;
+	try {
+		fd = openSync(configPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+		const fdStats = fstatSync(fd);
+		if (!fdStats.isFile()) {
+			throw new ConfigError('Project config must be a regular file', configPath);
+		}
+		if (fdStats.size > MAX_PROJECT_CONFIG_BYTES) {
+			throw new ConfigError(
+				`Project config exceeds maximum allowed size (${MAX_PROJECT_CONFIG_BYTES} bytes)`,
+				configPath,
+			);
+		}
+		content = readFileSync(fd, 'utf8');
+	} catch (error) {
+		if (error instanceof ConfigError) throw error;
+		throw new ConfigError('Failed to read project config', configPath);
+	} finally {
+		if (fd !== null) closeSync(fd);
+	}
+
+	let parsed: unknown;
+	try {
+		parsed = parseYaml(content, {
+			maxAliasCount: 0,
+			merge: false,
+			resolveKnownTags: false,
+			schema: 'failsafe',
+			prettyErrors: false,
+			logLevel: 'error',
+		});
+	} catch (error) {
+		const message = stripControlChars(error instanceof Error ? error.message : String(error));
+		throw new ConfigError(`Invalid project config YAML: ${message}`, configPath);
+	}
+
+	if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
 		throw new ConfigError('Invalid project config: expected an object', configPath);
 	}
 	const config = parsed as Record<string, unknown>;
@@ -359,10 +514,18 @@ export async function loadProjectConfig(projectDir: string): Promise<RedshiftCon
 	if (!environmentValidation.valid) {
 		throw new ConfigError(`Invalid environment config: ${environmentValidation.error}`, configPath);
 	}
-	const result = parsed as RedshiftConfig;
+	if (config.relays !== undefined && !Array.isArray(config.relays)) {
+		throw new ConfigError('Invalid project config: "relays" must be an array of URLs', configPath);
+	}
+	const relays = config.relays
+		? normalizeRelayUrls(config.relays as string[], 'project relay', {
+				allowPrivateOrLoopback: false,
+			})
+		: undefined;
 	return {
-		...result,
-		...(result.relays ? { relays: normalizeRelayUrls(result.relays, 'project relay') } : {}),
+		project: config.project,
+		environment: config.environment,
+		...(relays ? { relays } : {}),
 	};
 }
 
@@ -421,12 +584,26 @@ export async function getAuth(): Promise<AuthResult | null> {
 	// 2. Check bunker URL in env (for CI/CD with bunker)
 	const envBunker = process.env.REDSHIFT_BUNKER;
 	if (envBunker) {
-		// Parse bunker URL from env
+		// Parse bunker URL from env without leaking query parameters or pairing secrets
 		// Format: bunker://<pubkey>?relay=...&secret=...
-		const url = new URL(envBunker);
-		const bunkerPubkey = url.hostname || url.pathname.replace('//', '');
-		const relays = normalizeRelayUrls(url.searchParams.getAll('relay'), 'bunker relay');
-		const secret = url.searchParams.get('secret');
+		let url: URL;
+		let bunkerPubkey: string;
+		let relays: string[];
+		let secret: string | null;
+		try {
+			url = new URL(envBunker);
+			if (url.protocol !== 'bunker:') {
+				throw new ConfigError('REDSHIFT_BUNKER must use the bunker:// scheme');
+			}
+			bunkerPubkey = url.hostname || url.pathname.replace('//', '');
+			if (!bunkerPubkey) {
+				throw new ConfigError('REDSHIFT_BUNKER is missing a bunker public key');
+			}
+			relays = normalizeRelayUrls(url.searchParams.getAll('relay'), 'bunker relay');
+			secret = url.searchParams.get('secret');
+		} catch (error) {
+			throw new ConfigError(`Invalid REDSHIFT_BUNKER: ${redactBunkerErrorMessage(error)}`);
+		}
 
 		const bunkerAuth: BunkerAuth = {
 			bunkerPubkey,
@@ -506,22 +683,48 @@ export async function saveBunkerAuth(bunker: BunkerAuth): Promise<void> {
 	await saveConfig(config);
 }
 
+async function clearKeychainCredentialsOrFail(config: Config): Promise<void> {
+	const [existingNsec, existingBunker] = await Promise.all([
+		getNsecFromKeychain(),
+		getBunkerKeyFromKeychain(),
+	]);
+	const mayHaveNsec = existingNsec !== null || config.authMethod === 'nsec' || Boolean(config.nsec);
+	const mayHaveBunker =
+		existingBunker !== null || config.authMethod === 'bunker' || Boolean(config.bunker);
+
+	const [nsecDeleted, bunkerDeleted] = await Promise.all([
+		deleteNsecFromKeychain(),
+		deleteBunkerKeyFromKeychain(),
+	]);
+
+	if (mayHaveNsec && !nsecDeleted) {
+		throw new ConfigError(
+			'Failed to remove stored nsec from the system keychain; credentials may still be active.',
+			join(getConfigDir(), CONFIG_FILE),
+		);
+	}
+	if (mayHaveBunker && !bunkerDeleted) {
+		throw new ConfigError(
+			'Failed to remove stored bunker key from the system keychain; credentials may still be active.',
+			join(getConfigDir(), CONFIG_FILE),
+		);
+	}
+}
+
 /**
  * Clear all auth from config and keychain
  */
 export async function resetConfig(): Promise<void> {
-	await deleteNsecFromKeychain();
-	await deleteBunkerKeyFromKeychain();
+	const config = await loadConfig();
+	await clearKeychainCredentialsOrFail(config);
 	await saveConfig({});
 }
 
 export async function clearAuth(): Promise<void> {
-	// Clear from keychain (ignore errors - may not be available)
-	await deleteNsecFromKeychain();
-	await deleteBunkerKeyFromKeychain();
+	const config = await loadConfig();
+	await clearKeychainCredentialsOrFail(config);
 
 	// Clear from config file
-	const config = await loadConfig();
 	delete config.authMethod;
 	delete config.nsec;
 	delete config.bunker;

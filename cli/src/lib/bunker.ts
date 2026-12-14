@@ -8,6 +8,9 @@
  * L5: Journey-Validator - Secure authentication flow
  */
 
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
+import { isLocalhostHostname, isPrivateOrLinkLocalIpLiteral } from '@redshift/crypto';
 import { ResilientSimplePool } from '@redshift/rate-limiter';
 import type { EventTemplate, VerifiedEvent } from 'nostr-tools/core';
 import {
@@ -26,29 +29,37 @@ const DEFAULT_BUNKER_CONNECT_TIMEOUT_MS = 15000;
 const HEX_PUBKEY_PATTERN = /^[0-9a-f]{64}$/;
 const MAX_BUNKER_RELAYS = 16;
 
-function isPrivateOrLinkLocalIpLiteral(hostname: string): boolean {
-	const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-	if (host === '0.0.0.0' || host === '::') return true;
-	if (/^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) return true;
-	const match172 = /^172\.(\d+)\./.exec(host);
-	if (match172) {
-		const second = Number(match172[1]);
-		if (second >= 16 && second <= 31) return true;
-	}
-	const match100 = /^100\.(\d+)\./.exec(host);
-	if (match100) {
-		const second = Number(match100[1]);
-		if (second >= 64 && second <= 127) return true;
-	}
-	if (/^(fc|fd|fe8|fe9|fea|feb)/i.test(host) && host.includes(':')) return true;
-	return false;
+export interface ValidateBunkerRelayOptions {
+	allowLoopback?: boolean;
+}
+
+function isExplicitLoopbackHost(hostname: string): boolean {
+	const bare = hostname
+		.trim()
+		.toLowerCase()
+		.replace(/^\[|\]$/g, '');
+	return bare === 'localhost' || bare === '127.0.0.1' || bare === '::1';
+}
+
+function hasLoopbackRelay(relays: string[]): boolean {
+	return relays.some((relay) => {
+		try {
+			return isExplicitLoopbackHost(new URL(relay).hostname);
+		} catch {
+			return false;
+		}
+	});
 }
 
 /**
  * Validate relay URLs supplied by a bunker URI or a remote switch_relays response.
  * Prevents SSRF / plaintext WS downgrade to non-loopback or non-WebSocket targets.
  */
-export function validateBunkerRelayUrls(relays: unknown): string[] {
+export function validateBunkerRelayUrls(
+	relays: unknown,
+	options: ValidateBunkerRelayOptions = {},
+): string[] {
+	const { allowLoopback = true } = options;
 	if (!Array.isArray(relays) || relays.length === 0) {
 		throw new AuthError('Bunker returned no valid relay URLs', 'bunker');
 	}
@@ -61,7 +72,7 @@ export function validateBunkerRelayUrls(relays: unknown): string[] {
 			throw new AuthError('Bunker relay URL must be a string', 'bunker');
 		}
 		const trimmed = entry.trim();
-		if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) {
+		if (!trimmed || /[\s\x00-\x1f\x7f-\x9f]/.test(trimmed)) {
 			throw new AuthError(
 				'Bunker relay URL contains invalid whitespace or control characters',
 				'bunker',
@@ -75,11 +86,27 @@ export function validateBunkerRelayUrls(relays: unknown): string[] {
 		if (parsed.username || parsed.password) {
 			throw new AuthError('Bunker relay URL must not contain embedded credentials', 'bunker');
 		}
-		if (isPrivateOrLinkLocalIpLiteral(parsed.hostname)) {
-			throw new AuthError(
-				'Bunker relay URL must not target a private or link-local IP address',
-				'bunker',
-			);
+		const explicitLoopback = isExplicitLoopbackHost(parsed.hostname);
+		if (explicitLoopback) {
+			if (!allowLoopback) {
+				throw new AuthError(
+					'Bunker relay URL must not switch from remote relays to loopback',
+					'bunker',
+				);
+			}
+		} else {
+			if (parsed.protocol !== 'wss:') {
+				throw new AuthError(
+					'Unencrypted ws:// bunker relays are only allowed for loopback',
+					'bunker',
+				);
+			}
+			if (isPrivateOrLinkLocalIpLiteral(parsed.hostname) || isLocalhostHostname(parsed.hostname)) {
+				throw new AuthError(
+					'Bunker relay URL must not target a private, link-local, or mapped loopback IP address',
+					'bunker',
+				);
+			}
 		}
 		normalized.add(parsed.href);
 	}
@@ -124,25 +151,115 @@ function validateReturnedUserPubkey(pubkey: string, expectedUserPubkey?: string)
 	return pubkey;
 }
 
-function guardBunkerPool(pool: ResilientSimplePool): ResilientSimplePool {
+function wrapSafeOnAuth(onAuth?: (url: string) => void): (url: string) => void {
+	return (rawUrl: string) => {
+		const safeUrl = sanitizeBunkerAuthUrl(rawUrl);
+		if (!safeUrl) {
+			return;
+		}
+		onAuth?.(safeUrl);
+	};
+}
+
+async function assertResolvedHostPublic(hostname: string): Promise<void> {
+	const bare = hostname
+		.trim()
+		.toLowerCase()
+		.replace(/^\[|\]$/g, '');
+	if (isExplicitLoopbackHost(bare)) return;
+	if (isIP(bare) !== 0) {
+		if (isPrivateOrLinkLocalIpLiteral(bare)) {
+			throw new AuthError(
+				'Bunker relay URL must not target a private, link-local, or loopback IP address',
+				'bunker',
+			);
+		}
+		return;
+	}
+	let addresses: Array<{ address: string }>;
+	try {
+		addresses = await lookup(bare, { all: true });
+	} catch (error) {
+		throw new AuthError(
+			`Failed to resolve bunker relay host: ${error instanceof Error ? error.message : String(error)}`,
+			'bunker',
+		);
+	}
+	if (addresses.length === 0) {
+		throw new AuthError('Bunker relay host did not resolve to any IP address', 'bunker');
+	}
+	for (const record of addresses) {
+		if (isPrivateOrLinkLocalIpLiteral(record.address) || isLocalhostHostname(record.address)) {
+			throw new AuthError(
+				'Bunker relay hostname resolved to a private, link-local, or loopback IP address',
+				'bunker',
+			);
+		}
+	}
+}
+
+export function guardBunkerPool(
+	pool: ResilientSimplePool,
+	options: ValidateBunkerRelayOptions = {},
+): ResilientSimplePool {
+	const validate = (relays: string[]) => validateBunkerRelayUrls(relays, options);
+
+	const originalSubscribe = pool.subscribe.bind(pool);
+	pool.subscribe = ((relays: string[], ...rest: unknown[]) => {
+		const valid = validate(relays);
+		return (originalSubscribe as (r: string[], ...a: unknown[]) => unknown)(valid, ...rest);
+	}) as typeof pool.subscribe;
+
 	const originalSubscribeMany = pool.subscribeMany.bind(pool);
 	pool.subscribeMany = ((relays: string[], ...rest: unknown[]) => {
-		const valid = validateBunkerRelayUrls(relays);
+		const valid = validate(relays);
 		return (originalSubscribeMany as (r: string[], ...a: unknown[]) => unknown)(valid, ...rest);
 	}) as typeof pool.subscribeMany;
+
+	const originalSubscribeMap = pool.subscribeMap.bind(pool);
+	pool.subscribeMap = ((requests: { url: string; filter: unknown }[], ...rest: unknown[]) => {
+		const validRequests = requests.map((req) => ({
+			...req,
+			url: validate([req.url])[0]!,
+		}));
+		return (
+			originalSubscribeMap as (reqs: { url: string; filter: unknown }[], ...a: unknown[]) => unknown
+		)(validRequests, ...rest);
+	}) as typeof pool.subscribeMap;
+
 	const originalPublish = pool.publish.bind(pool);
 	pool.publish = ((relays: string[], ...rest: unknown[]) => {
-		const valid = validateBunkerRelayUrls(relays);
+		const valid = validate(relays);
 		return (originalPublish as (r: string[], ...a: unknown[]) => unknown)(valid, ...rest);
 	}) as typeof pool.publish;
+
+	const originalEnsureRelay = pool.ensureRelay.bind(pool);
+	pool.ensureRelay = (async (
+		url: string,
+		params?: Parameters<ResilientSimplePool['ensureRelay']>[1],
+	) => {
+		const validUrl = validate([url])[0]!;
+		const parsed = new URL(validUrl);
+		if (!isExplicitLoopbackHost(parsed.hostname)) {
+			await assertResolvedHostPublic(parsed.hostname);
+		}
+		const relay = await originalEnsureRelay(validUrl, params);
+		relay.onnotice = () => {};
+		return relay;
+	}) as typeof pool.ensureRelay;
+
 	return pool;
 }
 
-async function safeSwitchBunkerRelays(signer: BunkerSigner, timeoutMs?: number): Promise<void> {
+async function safeSwitchBunkerRelays(
+	signer: BunkerSigner,
+	timeoutMs?: number,
+	allowLoopback = false,
+): Promise<void> {
 	const previousRelays = [...signer.bp.relays];
 	await withBunkerTimeout(signer.switchRelays(), timeoutMs, 'Timed out switching bunker relays');
 	try {
-		signer.bp.relays = validateBunkerRelayUrls(signer.bp.relays);
+		signer.bp.relays = validateBunkerRelayUrls(signer.bp.relays, { allowLoopback });
 	} catch (error) {
 		signer.bp.relays = previousRelays;
 		throw error;
@@ -203,14 +320,20 @@ function createBunkerSigner(
 	bp: BunkerPointer,
 	params: BunkerSignerParams,
 ) {
+	const validatedRelays = validateBunkerRelayUrls(bp.relays);
+	const allowLoopback = hasLoopbackRelay(validatedRelays);
 	const validatedBp: BunkerPointer = {
 		...bp,
-		relays: validateBunkerRelayUrls(bp.relays),
+		relays: validatedRelays,
 	};
-	const pool = guardBunkerPool(new ResilientSimplePool());
-	const signer = BunkerSigner.fromBunker(clientSecretKey, validatedBp, { ...params, pool });
+	const pool = guardBunkerPool(new ResilientSimplePool(), { allowLoopback });
+	const signer = BunkerSigner.fromBunker(clientSecretKey, validatedBp, {
+		...params,
+		onauth: wrapSafeOnAuth(params.onauth),
+		pool,
+	});
 	bunkerSignerPools.set(signer, pool);
-	return signer;
+	return { signer, allowLoopback };
 }
 
 /** Close both the NIP-46 subscription and its owned relay pool. */
@@ -266,7 +389,14 @@ export async function connectToBunker(
 	}
 
 	// Create signer from bunker pointer with an explicitly owned relay pool.
-	const signer = createBunkerSigner(clientSecretKey, bp, params);
+	let signer: BunkerSigner;
+	let allowLoopback: boolean;
+	try {
+		({ signer, allowLoopback } = createBunkerSigner(clientSecretKey, bp, params));
+	} catch (error) {
+		clientSecretKey.fill(0);
+		throw error;
+	}
 
 	try {
 		// Connect to the bunker
@@ -281,7 +411,7 @@ export async function connectToBunker(
 			),
 			options.expectedUserPubkey,
 		);
-		await safeSwitchBunkerRelays(signer, options.timeout);
+		await safeSwitchBunkerRelays(signer, options.timeout, allowLoopback);
 
 		return {
 			signer,
@@ -290,8 +420,9 @@ export async function connectToBunker(
 			clientSecretKey,
 		};
 	} catch (error) {
-		// Clean up without masking the original connection failure.
+		// Clean up and zero ephemeral client secret key without masking the failure.
 		await closeBunkerSigner(signer).catch(() => undefined);
+		clientSecretKey.fill(0);
 		throw error;
 	}
 }
@@ -314,7 +445,14 @@ export async function reconnectToBunker(
 		params.onauth = options.onAuth;
 	}
 
-	const signer = createBunkerSigner(clientSecretKey, bp, params);
+	let signer: BunkerSigner;
+	let allowLoopback: boolean;
+	try {
+		({ signer, allowLoopback } = createBunkerSigner(clientSecretKey, bp, params));
+	} catch (error) {
+		clientSecretKey.fill(0);
+		throw error;
+	}
 
 	try {
 		await withBunkerTimeout(signer.connect(), options.timeout, 'Timed out connecting to bunker');
@@ -326,7 +464,7 @@ export async function reconnectToBunker(
 			),
 			options.expectedUserPubkey,
 		);
-		await safeSwitchBunkerRelays(signer, options.timeout);
+		await safeSwitchBunkerRelays(signer, options.timeout, allowLoopback);
 
 		return {
 			signer,
@@ -336,7 +474,39 @@ export async function reconnectToBunker(
 		};
 	} catch (error) {
 		await closeBunkerSigner(signer).catch(() => undefined);
+		clientSecretKey.fill(0);
 		throw error;
+	}
+}
+
+/**
+ * Attempt a best-effort NIP-46 logout RPC to revoke the active bunker session
+ * before clearing local credentials.
+ */
+export async function logoutBunkerSession(auth: BunkerAuth, timeoutMs = 5000): Promise<boolean> {
+	if (!auth.clientSecretKey) return false;
+	let clientSecretKey: Uint8Array;
+	try {
+		clientSecretKey = decodeClientSecretKey(auth.clientSecretKey);
+	} catch {
+		return false;
+	}
+	let signer: BunkerSigner | null = null;
+	try {
+		({ signer } = createBunkerSigner(clientSecretKey, bunkerAuthToPointer(auth, false), {}));
+		await withBunkerTimeout(
+			(signer as BunkerSigner & { logout: () => Promise<void> }).logout(),
+			timeoutMs,
+			'Timed out logging out of bunker session',
+		);
+		return true;
+	} catch {
+		return false;
+	} finally {
+		if (signer) {
+			await closeBunkerSigner(signer).catch(() => undefined);
+		}
+		clientSecretKey.fill(0);
 	}
 }
 
@@ -395,19 +565,25 @@ export async function reconnectFromBunkerAuth(
  * @param name - Application name to display
  * @returns Object with URI and wait function
  */
+export interface NostrConnectOptions {
+	onAuth?: (url: string) => void;
+}
+
 export async function createNostrConnectUri(
 	relays?: string[],
 	name = 'Redshift',
+	options: NostrConnectOptions = {},
 ): Promise<{
 	uri: string;
 	clientSecretKey: Uint8Array;
 	waitForConnection: (timeout?: number) => Promise<BunkerConnection>;
 }> {
+	// Validate relay URLs upfront before creating URI or connecting
+	const relayUrls = validateBunkerRelayUrls(relays || (await getRelays()));
+	const allowLoopback = hasLoopbackRelay(relayUrls);
+
 	const clientSecretKey = generateSecretKey();
 	const clientPubkey = getPublicKey(clientSecretKey);
-
-	// Use provided relays or defaults
-	const relayUrls = relays || (await getRelays());
 
 	// Generate a random secret
 	const secret = Array.from(crypto.getRandomValues(new Uint8Array(16)))
@@ -429,12 +605,19 @@ export async function createNostrConnectUri(
 		uri,
 		clientSecretKey,
 		waitForConnection: async (timeout = 120000) => {
-			const pool = guardBunkerPool(new ResilientSimplePool());
+			const pool = guardBunkerPool(new ResilientSimplePool(), { allowLoopback });
+			const safeOnAuth = wrapSafeOnAuth(options.onAuth);
 			let signer: BunkerSigner;
 			try {
-				signer = await BunkerSigner.fromURI(clientSecretKey, uri, { pool }, timeout);
+				const fromUriParams: BunkerSignerParams & { skipSwitchRelays?: boolean } = {
+					pool,
+					onauth: safeOnAuth,
+					skipSwitchRelays: true,
+				};
+				signer = await BunkerSigner.fromURI(clientSecretKey, uri, fromUriParams, timeout);
 			} catch (error) {
 				pool.destroy();
+				clientSecretKey.fill(0);
 				throw error;
 			}
 			bunkerSignerPools.set(signer, pool);
@@ -447,7 +630,7 @@ export async function createNostrConnectUri(
 						'Timed out fetching bunker public key',
 					),
 				);
-				await safeSwitchBunkerRelays(signer, timeout);
+				await safeSwitchBunkerRelays(signer, timeout, allowLoopback);
 
 				// Extract bunker pointer from signer
 				const bp = signer.bp;
@@ -460,6 +643,7 @@ export async function createNostrConnectUri(
 				};
 			} catch (error) {
 				await closeBunkerSigner(signer).catch(() => undefined);
+				clientSecretKey.fill(0);
 				throw error;
 			}
 		},
@@ -475,6 +659,7 @@ export class BunkerSecretManager {
 	private userPubkey: string;
 	private relays: string[];
 	private timeoutMs: number;
+	private clientSecretKey: Uint8Array;
 
 	constructor(
 		connection: BunkerConnection,
@@ -485,6 +670,7 @@ export class BunkerSecretManager {
 		this.userPubkey = connection.userPubkey;
 		this.relays = relays;
 		this.timeoutMs = timeoutMs;
+		this.clientSecretKey = connection.clientSecretKey;
 	}
 
 	/**
@@ -548,7 +734,11 @@ export class BunkerSecretManager {
 	 * Close the bunker connection
 	 */
 	async close(): Promise<void> {
-		await closeBunkerSigner(this.signer);
+		try {
+			await closeBunkerSigner(this.signer);
+		} finally {
+			this.clientSecretKey.fill(0);
+		}
 	}
 }
 

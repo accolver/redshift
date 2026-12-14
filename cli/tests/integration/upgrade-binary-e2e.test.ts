@@ -46,11 +46,16 @@ async function createFixture(options: FixtureOptions = {}) {
 			if (pathname.includes('/releases/tags/')) {
 				return Response.json({
 					tag_name: 'v9.9.9',
+					draft: false,
+					prerelease: false,
 					assets: [
 						{ name: assetName, browser_download_url: `${origin}/asset` },
 						{ name: 'checksums.txt', browser_download_url: `${origin}/checksums.txt` },
 					],
 				});
+			}
+			if (pathname.includes('/git/ref/tags/')) {
+				return Response.json({ object: { type: 'commit', sha: sourceDigest } });
 			}
 			if (pathname.includes('/commits/')) return Response.json({ sha: sourceDigest });
 			if (pathname === '/asset') return new Response(candidate);

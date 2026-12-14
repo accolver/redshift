@@ -56,7 +56,11 @@ get_latest_version() {
     if [ -n "${REDSHIFT_VERSION:-}" ]; then
         VERSION=$REDSHIFT_VERSION
     else
-        VERSION=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+        VERSION=$(curl -fsSL \
+            --proto '=https' --proto-redir '=https' \
+            --connect-timeout 15 --max-time 30 --max-filesize 1048576 \
+            "https://api.github.com/repos/${REPO}/releases/latest" \
+            | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
         if [ -z "$VERSION" ]; then
             error "Failed to fetch latest version from GitHub"
         fi
@@ -72,26 +76,63 @@ install_binary() {
         error "GitHub CLI (gh) is required to verify the release attestation"
     fi
 
+    # Fail closed on draft or withdrawn/prerelease pinned releases.
+    if [ -n "${REDSHIFT_VERSION:-}" ]; then
+        info "Verifying release status for ${VERSION}..."
+        RELEASE_STATUS=$(gh api "repos/${REPO}/releases/tags/${VERSION}" --jq '"\(.draft) \(.prerelease)"') \
+            || error "Failed to verify release metadata for ${VERSION}"
+        if [ "$RELEASE_STATUS" != "false false" ]; then
+            error "Refusing to install draft or prerelease release ${VERSION}"
+        fi
+    fi
+
     ASSET_NAME="${BINARY_NAME}-${OS}-${ARCH}"
     BINARY_PATH="${INSTALL_DIR}/${BINARY_NAME}"
     DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET_NAME}"
     mkdir -p "$INSTALL_DIR" || error "Failed to create install directory"
-    # The candidate must be on the destination filesystem so mv remains atomic.
-    TEMP_BINARY=$(mktemp "${INSTALL_DIR}/.redshift.XXXXXX") || error "Failed to create temporary file"
-    CHECKSUM_FILE="${TEMP_BINARY}.checksums.txt"
-    trap 'rm -f "$TEMP_BINARY" "$CHECKSUM_FILE"' EXIT HUP INT TERM
+    # Stage both candidate binary and checksum manifest inside a private 0700 directory
+    # on the destination filesystem so mv remains atomic and no predictable paths exist.
+    TEMP_DIR=$(umask 077 && mktemp -d "${INSTALL_DIR}/.redshift.XXXXXX") \
+        || error "Failed to create temporary directory"
+    chmod 700 "$TEMP_DIR" || error "Failed to restrict temporary directory permissions"
+    TEMP_BINARY="${TEMP_DIR}/${BINARY_NAME}"
+    CHECKSUM_FILE="${TEMP_DIR}/checksums.txt"
+    trap 'rm -rf "$TEMP_DIR"' EXIT HUP INT TERM
 
     info "Downloading Redshift ${VERSION} for ${OS}/${ARCH}..."
-    if ! curl -fsSL "$DOWNLOAD_URL" -o "$TEMP_BINARY"; then
+    if ! curl -fsSL \
+        --proto '=https' --proto-redir '=https' \
+        --connect-timeout 15 --max-time 120 --max-filesize 104857600 \
+        "$DOWNLOAD_URL" -o "$TEMP_BINARY"; then
         error "Failed to download binary from $DOWNLOAD_URL"
     fi
-    if ! curl -fsSL "https://github.com/${REPO}/releases/download/${VERSION}/checksums.txt" -o "$CHECKSUM_FILE"; then
+    if ! curl -fsSL \
+        --proto '=https' --proto-redir '=https' \
+        --connect-timeout 15 --max-time 30 --max-filesize 1048576 \
+        "https://github.com/${REPO}/releases/download/${VERSION}/checksums.txt" -o "$CHECKSUM_FILE"; then
         error "Failed to download trusted checksum manifest"
     fi
 
     info "Resolving release source identity..."
-    if ! SOURCE_DIGEST=$(gh api "repos/${REPO}/commits/${VERSION}" --jq .sha); then
-        error "Failed to resolve the release source digest"
+    TAG_REF=$(gh api "repos/${REPO}/git/ref/tags/${VERSION}" --jq '"\(.object.type) \(.object.sha)"') \
+        || error "Failed to resolve git tag ref for ${VERSION}"
+    REF_TYPE=$(printf '%s' "$TAG_REF" | awk '{print $1}')
+    REF_SHA=$(printf '%s' "$TAG_REF" | awk '{print $2}')
+    if ! printf '%s' "$REF_SHA" | grep -Eq '^[0-9a-f]{40}([0-9a-f]{24})?$'; then
+        error "GitHub returned an invalid tag reference SHA"
+    fi
+    if [ "$REF_TYPE" = "tag" ]; then
+        TAG_OBJECT=$(gh api "repos/${REPO}/git/tags/${REF_SHA}" --jq '"\(.object.type) \(.object.sha)"') \
+            || error "Failed to dereference annotated tag ${VERSION}"
+        DEREF_TYPE=$(printf '%s' "$TAG_OBJECT" | awk '{print $1}')
+        SOURCE_DIGEST=$(printf '%s' "$TAG_OBJECT" | awk '{print $2}')
+        if [ "$DEREF_TYPE" != "commit" ]; then
+            error "Annotated tag ${VERSION} does not point to a commit"
+        fi
+    elif [ "$REF_TYPE" = "commit" ]; then
+        SOURCE_DIGEST="$REF_SHA"
+    else
+        error "Unsupported git tag target type: ${REF_TYPE}"
     fi
     if ! printf '%s' "$SOURCE_DIGEST" | grep -Eq '^[0-9a-f]{40}([0-9a-f]{24})?$'; then
         error "GitHub returned an invalid release source digest"
@@ -129,12 +170,16 @@ install_binary() {
         error "Downloaded binary checksum verification failed"
     fi
 
-    chmod +x "$TEMP_BINARY"
-    if ! "$TEMP_BINARY" --version >/dev/null 2>&1; then
-        error "Downloaded binary failed its smoke test; refusing to install"
+    chmod 755 "$TEMP_BINARY"
+    EXPECTED_VERSION="${VERSION#v}"
+    ESCAPED_VERSION=$(printf '%s' "$EXPECTED_VERSION" | sed 's/[.[\*^$()+?{|]/\\&/g')
+    REPORTED_VERSION=$("$TEMP_BINARY" --version 2>/dev/null) \
+        || error "Downloaded binary failed its smoke test; refusing to install"
+    if ! printf '%s\n' "$REPORTED_VERSION" | grep -Eq "(^|[^0-9A-Za-z.-])v?${ESCAPED_VERSION}($|[^0-9A-Za-z.-])"; then
+        error "Downloaded binary reported version '${REPORTED_VERSION}', expected '${EXPECTED_VERSION}'; refusing to install"
     fi
     mv -f "$TEMP_BINARY" "$BINARY_PATH"
-    rm -f "$CHECKSUM_FILE"
+    rm -rf "$TEMP_DIR"
     trap - EXIT HUP INT TERM
 
     success "Installed verified Redshift binary to $BINARY_PATH"

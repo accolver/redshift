@@ -396,5 +396,45 @@ describe('Secrets Export/Import', () => {
 			expect(csv).toContain(`FORMULA,"'=HYPERLINK(""http://evil"")"`);
 			expect(csv).toContain('SAFE,ok');
 		});
+
+		it('neutralizes CSV formulas by default including leading control chars, Unicode whitespace, embedded newlines, and semicolon quoting (F-a1b1ab4ae5)', () => {
+			expect(neutralizeCsvFormula('\n=HYPERLINK("http://evil")')).toBe(
+				`'\n'=HYPERLINK("http://evil")`,
+			);
+			expect(neutralizeCsvFormula('\f=1+1')).toBe("'\f=1+1");
+			expect(neutralizeCsvFormula('\uFEFF=1+1')).toBe("'\uFEFF=1+1");
+			expect(neutralizeCsvFormula('\u00A0+1+1')).toBe("'\u00A0+1+1");
+			expect(neutralizeCsvFormula('line1\n=1+1')).toBe("line1\n'=1+1");
+			expect(neutralizeCsvFormula('line1\r\n@SUM(A1)')).toBe("line1\r\n'@SUM(A1)");
+
+			// Default exportToCsv neutralizes formulas and quotes semicolons
+			const csv = exportToCsv([
+				{ key: 'FORMULA', value: '=1+1' },
+				{ key: 'SEMICOLON', value: 'x;=HYPERLINK("http://evil")' },
+			]);
+			expect(csv).toContain("FORMULA,'=1+1");
+			expect(csv).toContain('SEMICOLON,"x;=HYPERLINK(""http://evil"")"');
+		});
+
+		it('rejects invalid and reserved secret keys across JSON, YAML, CSV, and ENV imports and hardens exports (F-9ed8c9cdab)', () => {
+			const badKeys = [
+				'A=1\nLD_PRELOAD=/tmp/x.so\nB',
+				'PATH',
+				'LD_PRELOAD',
+				'HOME',
+				'BASH_FUNC_x',
+				'123BAD',
+			];
+			for (const badKey of badKeys) {
+				expect(() => parseJson(JSON.stringify({ [badKey]: 'val' }))).toThrow();
+				expect(() => parseCsv(`key,value\n"${badKey.replace(/"/g, '""')}",val`)).toThrow();
+			}
+			expect(() => parseYaml('PATH: /evil')).toThrow();
+			expect(() => parseYaml('BAD KEY: val')).toThrow();
+			expect(() => parseEnv('LD_PRELOAD=/tmp/x.so')).toThrow();
+			expect(() => exportToEnv([{ key: 'A=1\nB', value: 'val' }])).toThrow();
+			// Non-identifier keys in YAML export are JSON-quoted so they cannot inject YAML syntax
+			expect(exportToYaml([{ key: 'A: 1\nB', value: 'val' }])).toBe('"A: 1\\nB": "val"');
+		});
 	});
 });

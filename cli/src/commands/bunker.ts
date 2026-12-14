@@ -146,7 +146,13 @@ async function loadOrCreateConfig(
 }
 
 function bunkerUri(config: StoredBunkerPrototypeConfig, includeSecret = true): string {
-	const signerPubkey = getPublicKey(hexToBytes(config.signerSecretKey));
+	const keyBytes = hexToBytes(config.signerSecretKey);
+	let signerPubkey: string;
+	try {
+		signerPubkey = getPublicKey(keyBytes);
+	} finally {
+		keyBytes.fill(0);
+	}
 	const params = new URLSearchParams();
 	for (const relay of config.relays) {
 		params.append('relay', relay);
@@ -166,15 +172,22 @@ export async function bunkerCommand(options: BunkerCommandOptions): Promise<void
 	const userSecretKey = hexToBytes(config.userSecretKey);
 
 	if (options.subcommand === 'status') {
-		console.log('Redshift bunker prototype');
-		console.log(`  Config: ${getBunkerConfigPath()}`);
-		console.log(`  Signer pubkey: ${getPublicKey(signerSecretKey)}`);
-		console.log(`  User pubkey: ${getPublicKey(userSecretKey)}`);
-		console.log(`  Relays: ${config.relays.join(', ')}`);
-		console.log('  Running: unavailable from one-shot status command');
-		console.log('  Connected clients: unavailable from one-shot status command');
-		console.log(`  Connection URI: ${bunkerUri(config, false)}`);
-		console.log('  Run `redshift bunker start` to rotate and print a fresh one-time pairing URI.');
+		try {
+			console.log('Redshift bunker prototype');
+			console.log(`  Config: ${getBunkerConfigPath()}`);
+			console.log(`  Signer pubkey: ${getPublicKey(signerSecretKey)}`);
+			console.log(`  User pubkey: ${getPublicKey(userSecretKey)}`);
+			console.log(`  Relays: ${config.relays.join(', ')}`);
+			console.log('  Running: unavailable from one-shot status command');
+			console.log('  Connected clients: unavailable from one-shot status command');
+			console.log(`  Connection URI: ${bunkerUri(config, false)}`);
+			console.log(
+				'  Run `redshift bunker start` to rotate and print a fresh one-time pairing URI.',
+			);
+		} finally {
+			signerSecretKey.fill(0);
+			userSecretKey.fill(0);
+		}
 		return;
 	}
 
@@ -192,13 +205,20 @@ export async function bunkerCommand(options: BunkerCommandOptions): Promise<void
 	);
 	console.log('Press Ctrl+C to stop.');
 
-	const service = startNip46BunkerService({
-		signerSecretKey,
-		userSecretKey,
-		relays: config.relays,
-		secret: config.secret,
-		...(options.relayPool ? { relayPool: options.relayPool } : {}),
-	});
+	let service: ReturnType<typeof startNip46BunkerService>;
+	try {
+		service = startNip46BunkerService({
+			signerSecretKey,
+			userSecretKey,
+			relays: config.relays,
+			secret: config.secret,
+			...(options.relayPool ? { relayPool: options.relayPool } : {}),
+		});
+	} catch (error) {
+		signerSecretKey.fill(0);
+		userSecretKey.fill(0);
+		throw error;
+	}
 
 	if (options.runOnceForTest) {
 		await service.close();

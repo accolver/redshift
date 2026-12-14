@@ -136,9 +136,15 @@ export async function runCommand(options: RunOptions): Promise<number> {
 	const auth = await requireAuth();
 	const relays = projectConfig?.relays || (await getRelays());
 	const authRelays = await getAuthRelays();
-	const manager = new SecretManager(auth.privateKey ?? auth.signer!);
+	let manager: SecretManager;
+	try {
+		manager = new SecretManager(auth.privateKey ?? auth.signer!);
+	} finally {
+		auth.privateKey?.fill(0);
+	}
 	manager.connect(relays, { authRelays });
 
+	let env: Record<string, string>;
 	try {
 		console.error(`Fetching secrets for ${projectId}/${environment}...`);
 		const secrets = await manager.fetchSecrets(projectId, environment);
@@ -151,18 +157,19 @@ export async function runCommand(options: RunOptions): Promise<number> {
 			process.env as Record<string, string | undefined>,
 			secrets || {},
 		);
-		const env = applyPreserveEnvironment(process.env, injectedEnv, options.preserveEnv ?? []);
-		console.error(`Running: ${formatChildCommandForLog(childCommand)}\n`);
-
-		const child = spawn(childCommand.executable, childCommand.args, {
-			env,
-			stdio: 'inherit',
-			shell: false,
-		});
-		return await waitForChild(child);
+		env = applyPreserveEnvironment(process.env, injectedEnv, options.preserveEnv ?? []);
 	} finally {
+		manager.clearCache();
 		await manager.close();
 	}
+
+	console.error(`Running: ${formatChildCommandForLog(childCommand)}\n`);
+	const child = spawn(childCommand.executable, childCommand.args, {
+		env,
+		stdio: 'inherit',
+		shell: false,
+	});
+	return await waitForChild(child);
 }
 
 /** Dry run - show what would be injected without executing. */
@@ -180,7 +187,12 @@ export async function runDryCommand(options: RunOptions): Promise<void> {
 	const auth = await requireAuth();
 	const relays = projectConfig?.relays || (await getRelays());
 	const authRelays = await getAuthRelays();
-	const manager = new SecretManager(auth.privateKey ?? auth.signer!);
+	let manager: SecretManager;
+	try {
+		manager = new SecretManager(auth.privateKey ?? auth.signer!);
+	} finally {
+		auth.privateKey?.fill(0);
+	}
 	manager.connect(relays, { authRelays });
 
 	try {

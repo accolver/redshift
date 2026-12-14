@@ -248,10 +248,13 @@ chmod 700 ~/.redshift
 nak key generate > ~/.redshift/bunker.key
 chmod 600 ~/.redshift/bunker.key
 
-# Start the bunker in the background without printing the key in your shell history.
-# Its output is saved so Redshift can read the generated bunker:// URL for you.
-nak bunker --sec "$(cat ~/.redshift/bunker.key)" relay.damus.io nos.lol \
-  > ~/.redshift/bunker.log 2>&1 &
+# Start the bunker in the background without passing the key in process argv.
+# Use an environment variable inside a subshell (never --sec on the command line)
+# so the persistent signing key is not exposed in ps or /proc/<pid>/cmdline.
+(
+  export NOSTR_SECRET_KEY="$(cat ~/.redshift/bunker.key)"
+  exec nak bunker relay.damus.io nos.lol
+) > ~/.redshift/bunker.log 2>&1 &
 echo $! > ~/.redshift/bunker.pid
 
 # Wait for nak to print the bunker URL, then export it.
@@ -264,6 +267,20 @@ redshift login --bunker-stdin
 
 # Re-authenticate an existing Redshift CLI profile through the same protected input path.
 redshift login --force --bunker-stdin`} />
+
+		<div class="not-prose my-4 flex items-start gap-3 rounded-lg border border-tokyo-orange/40 bg-tokyo-orange/5 p-4">
+			<AlertTriangle class="size-5 shrink-0 text-tokyo-orange" />
+			<div>
+				<p class="font-medium text-tokyo-orange">Never pass persistent keys via <code>--sec</code> in argv</p>
+				<p class="mt-1 text-sm text-muted-foreground">
+					Passing <code>--sec "$(cat ~/.redshift/bunker.key)"</code> places your raw signing key in
+					process arguments, exposing it to other local users via <code>ps</code> and
+					<code>/proc/&lt;pid&gt;/cmdline</code> for the lifetime of the daemon. Always provide the
+					key via <code>NOSTR_SECRET_KEY</code>, a restricted service environment file, or a
+					single-tenant isolated host.
+				</p>
+			</div>
+		</div>
 
 		<ProseHeading level={4} id="nak-operation">Persistent Operation Boundary</ProseHeading>
 		<p>

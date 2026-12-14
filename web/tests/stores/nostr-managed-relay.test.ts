@@ -5,8 +5,9 @@
  * Tests for checkManagedRelayAccess, getRelaysForUser, syncSecretsToManagedRelay
  */
 
-import { HISTORY_LIMITS } from '@redshift/crypto';
+import { HISTORY_LIMITS, wrapSecrets } from '@redshift/crypto';
 import type { EventTemplate, NostrEvent } from 'nostr-tools';
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure';
 import { Subscription } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -16,22 +17,69 @@ vi.stubGlobal('fetch', mockFetch);
 
 // Use vi.hoisted to set up shared mock state BEFORE vi.mock calls execute
 // vi.mock is hoisted to the top of the file, so we need vi.hoisted to run first
-const { mockEvents, mockPublish, mockSubscriptions } = vi.hoisted(() => {
-	const mockEvents: NostrEvent[] = [];
-	const mockPublish = vi.fn().mockResolvedValue(undefined);
-	const mockSubscriptions: Array<{
-		relays: string[];
-		filters: Array<Record<string, unknown>>;
-		next?: (event: NostrEvent) => void;
-	}> = [];
-	return { mockEvents, mockPublish, mockSubscriptions };
-});
+const { mockEvents, mockPublish, mockSubscriptions, mockRelaysMap, mockRelayRemove, mockAuthKey } =
+	vi.hoisted(() => {
+		const mockEvents: NostrEvent[] = [];
+		const mockPublish = vi.fn().mockResolvedValue(undefined);
+		const mockSubscriptions: Array<{
+			relays: string[];
+			filters: Array<Record<string, unknown>>;
+			next?: (event: NostrEvent) => void;
+			unsubscribed?: boolean;
+		}> = [];
+		const mockRelaysMap = new Map<string, { url: string; close: () => void }>();
+		const mockRelayRemove = vi.fn((relay: { url: string; close: () => void }, close = true) => {
+			if (close) relay.close();
+			mockRelaysMap.delete(relay.url);
+		});
+		const mockAuthKey: { key: Uint8Array | null; pubkey: string | null } = {
+			key: null,
+			pubkey: null,
+		};
+		return {
+			mockEvents,
+			mockPublish,
+			mockSubscriptions,
+			mockRelaysMap,
+			mockRelayRemove,
+			mockAuthKey,
+		};
+	});
+
+vi.mock('$lib/stores/auth.svelte', () => ({
+	getAuthState: () => ({
+		isConnected: mockAuthKey.pubkey !== null,
+		pubkey: mockAuthKey.pubkey,
+		method: mockAuthKey.key ? 'nsec' : 'none',
+		error: null,
+		profile: null,
+	}),
+	getPrivateKey: async () => (mockAuthKey.key ? mockAuthKey.key.slice() : null),
+	getDecryptFn: () => null,
+	signEvent: vi.fn(),
+}));
 
 vi.mock('applesauce-core', () => {
 	return {
 		EventStore: class MockEventStore {
+			deletedIds = new Set<string>();
+			deletedCoords = new Map<string, number>();
+			expirations = new Map<string, number>();
+			expirationTimeout: ReturnType<typeof setTimeout> | null = null;
+			nextExpirationCheck: number | null = null;
 			add(event: NostrEvent) {
-				mockEvents.push(event);
+				if (!mockEvents.some((existing) => existing.id === event.id)) {
+					mockEvents.push(event);
+				}
+			}
+			remove(eventOrId: string | NostrEvent) {
+				const targetId = typeof eventOrId === 'string' ? eventOrId : eventOrId.id;
+				const idx = mockEvents.findIndex((e) => e.id === targetId);
+				if (idx !== -1) {
+					mockEvents.splice(idx, 1);
+					return true;
+				}
+				return false;
 			}
 			database = {
 				getByFilters: (filters: { kinds?: number[] }[]) =>
@@ -57,24 +105,42 @@ vi.mock('applesauce-core', () => {
 vi.mock('applesauce-relay', () => {
 	return {
 		RelayPool: class MockRelayPool {
+			relays = mockRelaysMap;
+			remove = mockRelayRemove;
 			publish = mockPublish;
-			relay = vi.fn().mockReturnValue({
-				authenticated: false,
-				challenge$: { subscribe: vi.fn(() => new Subscription()) },
-				authenticate: vi.fn(),
+			relay = vi.fn((url: string) => {
+				const entry = {
+					url,
+					close: vi.fn(),
+					authenticated: false,
+					challenge$: { subscribe: vi.fn(() => new Subscription()) },
+					authenticate: vi.fn(),
+				};
+				mockRelaysMap.set(url, entry);
+				return entry;
 			});
 			subscription = vi.fn((relays: string[], filters: Array<Record<string, unknown>>) => {
-				const captured = { relays, filters } as {
+				for (const url of relays) {
+					if (!mockRelaysMap.has(url)) {
+						mockRelaysMap.set(url, { url, close: vi.fn() });
+					}
+				}
+				const captured = { relays, filters, unsubscribed: false } as {
 					relays: string[];
 					filters: Array<Record<string, unknown>>;
 					next?: (event: NostrEvent) => void;
+					unsubscribed?: boolean;
 				};
 				mockSubscriptions.push(captured);
 				return {
 					pipe: vi.fn().mockReturnValue({
 						subscribe: vi.fn((observer: { next?: (event: NostrEvent) => void }) => {
 							captured.next = observer.next;
-							return { unsubscribe: vi.fn() };
+							return {
+								unsubscribe: vi.fn(() => {
+									captured.unsubscribed = true;
+								}),
+							};
 						}),
 					}),
 				};
@@ -91,6 +157,7 @@ vi.mock('$lib/rate-limiter', () => {
 			waitForSlot = vi.fn().mockResolvedValue(undefined);
 			reset = vi.fn();
 		},
+		isPermanentError: vi.fn().mockReturnValue(false),
 		withPublishBackoff: vi.fn().mockImplementation(async (fn: () => Promise<void>) => fn()),
 		executeWithQuorum: vi
 			.fn()
@@ -120,6 +187,8 @@ import {
 	getRelayState,
 	getRelaysForUser,
 	getRuntimeRelays,
+	isRelayIngestionHalted,
+	publishEvent,
 	resetManagedRelaySync,
 	syncSecretsToManagedRelay,
 	watchManagedRelayAuthentication,
@@ -132,6 +201,9 @@ describe('Managed Relay Integration', () => {
 		mockFetch.mockReset();
 		mockPublish.mockReset().mockResolvedValue(undefined);
 		mockSubscriptions.length = 0;
+		mockRelaysMap.clear();
+		mockAuthKey.key = null;
+		mockAuthKey.pubkey = null;
 		disconnect();
 		// Reset internal state
 		resetManagedRelaySync();
@@ -240,6 +312,154 @@ describe('Managed Relay Integration', () => {
 				relays: [],
 				hasManagedAccess: false,
 			});
+		});
+
+		it('does not allow forged event IDs from a malicious relay to poison cross-relay deduplication (F-e2ee5cb68e)', () => {
+			const sk = generateSecretKey();
+			const pubkey = getPublicKey(sk);
+			const genuine = wrapSecrets({ API_KEY: 'real' }, sk, 'proj|dev').event as NostrEvent;
+			const forged: NostrEvent = {
+				...genuine,
+				content: 'forged-ciphertext',
+				sig: '0'.repeat(128),
+			};
+
+			connectAndSync(pubkey, ['wss://malicious.example', 'wss://honest.example']);
+			// Malicious relay delivers forged frame with genuine ID first
+			mockSubscriptions[0]?.next?.(forged);
+			expect(mockEvents).toHaveLength(0);
+			// Honest relay delivers authentic signed event with same ID
+			mockSubscriptions[1]?.next?.(genuine);
+			expect(mockEvents.map((e) => e.id)).toEqual([genuine.id]);
+		});
+
+		it('rejects unsolicited kind-5 deletion events and clears deletion state on disconnect (X-1d2f29b233)', () => {
+			const sk = generateSecretKey();
+			const pubkey = getPublicKey(sk);
+			const attackerSk = generateSecretKey();
+			const projectEvent = finalizeEvent(
+				{
+					kind: 30078,
+					created_at: Math.floor(Date.now() / 1000),
+					tags: [['d', 'proj-1']],
+					content: JSON.stringify({ type: 'project', slug: 'proj-1', displayName: 'Proj' }),
+				},
+				sk,
+			) as NostrEvent;
+			const unsolicitedDeletion = finalizeEvent(
+				{
+					kind: 5,
+					created_at: Math.floor(Date.now() / 1000) + 100,
+					tags: [
+						['a', `30078:${pubkey}:proj-1`],
+						['e', projectEvent.id],
+					],
+					content: 'evil delete',
+				},
+				attackerSk,
+			) as NostrEvent;
+
+			connectAndSync(pubkey, ['wss://relay.example']);
+			mockSubscriptions[0]?.next?.(projectEvent);
+			mockSubscriptions[0]?.next?.(unsolicitedDeletion);
+			expect(mockEvents.map((e) => e.id)).toEqual([projectEvent.id]);
+
+			// Simulate stale deletion state and confirm disconnect() clears it
+			const storeInternals = eventStore as unknown as {
+				deletedIds: Set<string>;
+				deletedCoords: Map<string, number>;
+			};
+			storeInternals.deletedIds.add('stale-id');
+			storeInternals.deletedCoords.set('30078:abc:def', 9999);
+			disconnect();
+			expect(storeInternals.deletedIds.size).toBe(0);
+			expect(storeInternals.deletedCoords.size).toBe(0);
+		});
+
+		it('evicts events exclusively from a quarantined relay while preserving healthy relays (X-fb68a4635c)', () => {
+			const sk = generateSecretKey();
+			const pubkey = getPublicKey(sk);
+			const honestEvent = wrapSecrets({ GOOD: '1' }, sk, 'proj|dev').event as NostrEvent;
+			const floodedEvent = wrapSecrets({ SPAM: '1' }, sk, 'proj|dev').event as NostrEvent;
+
+			connectAndSync(pubkey, ['wss://flooded.example', 'wss://honest.example']);
+			// Flooded relay sends 1 valid event, then floods oversized payload to trigger quarantine
+			mockSubscriptions[0]?.next?.(floodedEvent);
+			expect(mockEvents.map((e) => e.id)).toContain(floodedEvent.id);
+
+			const oversized: NostrEvent = {
+				...floodedEvent,
+				id: '9'.repeat(64),
+				content: 'x'.repeat(2 * 1024 * 1024 + 1),
+			};
+			mockSubscriptions[0]?.next?.(oversized);
+
+			// Flooded relay's exclusive event is evicted and its subscription unsubscribed
+			expect(mockEvents.map((e) => e.id)).not.toContain(floodedEvent.id);
+			expect(mockSubscriptions[0]?.unsubscribed).toBe(true);
+			expect(isRelayIngestionHalted()).toBe(false);
+
+			// Healthy relay continues delivering authentic events
+			mockSubscriptions[1]?.next?.(honestEvent);
+			expect(mockEvents.map((e) => e.id)).toEqual([honestEvent.id]);
+		});
+
+		it('latches relayIngestionHalted on stopRelayIngestion and blocks publishEvent until reconnect (X-f4c47a7257)', async () => {
+			const sk = generateSecretKey();
+			const pubkey = getPublicKey(sk);
+			const validEvent = wrapSecrets({ K: 'V' }, sk, 'proj|dev').event as NostrEvent;
+
+			connectAndSync(pubkey, ['wss://only-relay.example']);
+			const oversized: NostrEvent = {
+				...validEvent,
+				id: '8'.repeat(64),
+				content: 'x'.repeat(2 * 1024 * 1024 + 1),
+			};
+			mockSubscriptions[0]?.next?.(oversized);
+
+			expect(isRelayIngestionHalted()).toBe(true);
+			await expect(publishEvent(validEvent, ['wss://only-relay.example'])).rejects.toThrow(
+				'safety bound',
+			);
+
+			// Explicit disconnect clears the latched halt
+			disconnect();
+			expect(isRelayIngestionHalted()).toBe(false);
+		});
+
+		it('actively closes and removes relayPool sockets on disconnect and ignores stale NIP-42 callbacks (F-a4bc99b8ab)', async () => {
+			const pubkey = 'a'.repeat(64);
+			connectAndSync(pubkey, [MANAGED_RELAY, 'wss://public.example']);
+			const sockets = [...mockRelaysMap.values()];
+			expect(sockets.length).toBeGreaterThan(0);
+
+			disconnect();
+			expect(mockRelayRemove).toHaveBeenCalledTimes(sockets.length);
+			for (const relay of sockets) {
+				expect(relay.close).toHaveBeenCalledTimes(1);
+			}
+			expect(mockRelaysMap.size).toBe(0);
+
+			// watchManagedRelayAuthentication ignores challenges after unsubscribe
+			let observer: ((challenge: string | null) => void) | undefined;
+			const authenticate = vi.fn();
+			const sub = watchManagedRelayAuthentication(
+				{
+					authenticated: false,
+					challenge$: {
+						subscribe(cb) {
+							observer = cb;
+							return new Subscription();
+						},
+					},
+					authenticate,
+				},
+				vi.fn(),
+				vi.fn(),
+			);
+			sub.unsubscribe();
+			observer?.('late-challenge');
+			expect(authenticate).not.toHaveBeenCalled();
 		});
 	});
 
@@ -498,6 +718,9 @@ describe('Managed Relay Integration', () => {
 	});
 
 	describe('syncSecretsToManagedRelay', () => {
+		const createAuthenticGiftWrap = (sk: Uint8Array, value: string): NostrEvent =>
+			wrapSecrets({ KEY: value }, sk, 'project|dev').event as NostrEvent;
+
 		const createMockEvent = (kind: number, id: string): NostrEvent => ({
 			id,
 			kind,
@@ -506,6 +729,12 @@ describe('Managed Relay Integration', () => {
 			content: 'test-content',
 			tags: [],
 			sig: 'test-sig',
+		});
+
+		beforeEach(() => {
+			const sk = generateSecretKey();
+			mockAuthKey.key = sk;
+			mockAuthKey.pubkey = getPublicKey(sk);
 		});
 
 		it('returns zeros if already synced this session', async () => {
@@ -518,16 +747,32 @@ describe('Managed Relay Integration', () => {
 			expect(result2).toEqual({ synced: 0, errors: 0 });
 		});
 
-		it('syncs kind 1059 (gift-wrapped) events', async () => {
+		it('syncs verified owner-authored kind 1059 gift-wrapped events and skips unauthenticated spam (F-016d8c72f6)', async () => {
 			const store = eventStore as unknown as { __addMockEvent: (e: NostrEvent) => void };
-			const giftWrapEvent = createMockEvent(1059, 'gift-wrap-1');
-			store.__addMockEvent(giftWrapEvent);
+			const authentic = createAuthenticGiftWrap(mockAuthKey.key!, 'val-1');
+			const attackerKey = generateSecretKey();
+			const attackerEvent = finalizeEvent(
+				{
+					kind: 1059,
+					created_at: Math.floor(Date.now() / 1000),
+					tags: [
+						['p', mockAuthKey.pubkey!],
+						['t', 'redshift-secrets'],
+					],
+					content: 'unauthenticated-spam-payload',
+				},
+				attackerKey,
+			) as NostrEvent;
+			store.__addMockEvent(authentic);
+			store.__addMockEvent(attackerEvent);
+			store.__addMockEvent(createMockEvent(1059, 'forged-1'));
 
 			const result = await syncSecretsToManagedRelay();
 
 			expect(result.synced).toBe(1);
 			expect(result.errors).toBe(0);
-			expect(mockPublish).toHaveBeenCalledWith([MANAGED_RELAY], giftWrapEvent);
+			expect(mockPublish).toHaveBeenCalledTimes(1);
+			expect(mockPublish).toHaveBeenCalledWith([MANAGED_RELAY], authentic);
 		});
 
 		it('skips plaintext kind 30078 (Redshift) metadata events on managed relay', async () => {
@@ -546,7 +791,7 @@ describe('Managed Relay Integration', () => {
 			const store = eventStore as unknown as { __addMockEvent: (e: NostrEvent) => void };
 			store.__addMockEvent(createMockEvent(0, 'profile-1')); // Kind 0 - profile
 			store.__addMockEvent(createMockEvent(1, 'note-1')); // Kind 1 - note
-			store.__addMockEvent(createMockEvent(1059, 'gift-wrap-1')); // Should be synced
+			store.__addMockEvent(createAuthenticGiftWrap(mockAuthKey.key!, 'val-1')); // Should be synced
 
 			const result = await syncSecretsToManagedRelay();
 
@@ -554,10 +799,10 @@ describe('Managed Relay Integration', () => {
 			expect(mockPublish).toHaveBeenCalledTimes(1);
 		});
 
-		it('counts multiple synced kind 1059 events while excluding kind 30078', async () => {
+		it('counts multiple synced verified kind 1059 events while excluding kind 30078', async () => {
 			const store = eventStore as unknown as { __addMockEvent: (e: NostrEvent) => void };
-			store.__addMockEvent(createMockEvent(1059, 'gift-wrap-1'));
-			store.__addMockEvent(createMockEvent(1059, 'gift-wrap-2'));
+			store.__addMockEvent(createAuthenticGiftWrap(mockAuthKey.key!, 'val-1'));
+			store.__addMockEvent(createAuthenticGiftWrap(mockAuthKey.key!, 'val-2'));
 			store.__addMockEvent(createMockEvent(30078, 'redshift-1'));
 			store.__addMockEvent(createMockEvent(30078, 'redshift-2'));
 
@@ -570,8 +815,8 @@ describe('Managed Relay Integration', () => {
 
 		it('counts errors when publish fails', async () => {
 			const store = eventStore as unknown as { __addMockEvent: (e: NostrEvent) => void };
-			store.__addMockEvent(createMockEvent(1059, 'gift-wrap-1'));
-			store.__addMockEvent(createMockEvent(1059, 'gift-wrap-2'));
+			store.__addMockEvent(createAuthenticGiftWrap(mockAuthKey.key!, 'val-1'));
+			store.__addMockEvent(createAuthenticGiftWrap(mockAuthKey.key!, 'val-2'));
 
 			// First publish succeeds, second fails
 			mockPublish
@@ -586,9 +831,9 @@ describe('Managed Relay Integration', () => {
 
 		it('continues syncing after an error', async () => {
 			const store = eventStore as unknown as { __addMockEvent: (e: NostrEvent) => void };
-			store.__addMockEvent(createMockEvent(1059, 'gift-wrap-1'));
-			store.__addMockEvent(createMockEvent(1059, 'gift-wrap-2'));
-			store.__addMockEvent(createMockEvent(1059, 'gift-wrap-3'));
+			store.__addMockEvent(createAuthenticGiftWrap(mockAuthKey.key!, 'val-1'));
+			store.__addMockEvent(createAuthenticGiftWrap(mockAuthKey.key!, 'val-2'));
+			store.__addMockEvent(createAuthenticGiftWrap(mockAuthKey.key!, 'val-3'));
 
 			// First fails, second and third succeed
 			mockPublish
@@ -605,14 +850,14 @@ describe('Managed Relay Integration', () => {
 
 		it('sets synced flag to prevent duplicate syncs', async () => {
 			const store = eventStore as unknown as { __addMockEvent: (e: NostrEvent) => void };
-			store.__addMockEvent(createMockEvent(1059, 'gift-wrap-1'));
+			store.__addMockEvent(createAuthenticGiftWrap(mockAuthKey.key!, 'val-1'));
 
 			// First sync
 			await syncSecretsToManagedRelay();
 			expect(mockPublish).toHaveBeenCalledTimes(1);
 
 			// Add another event
-			store.__addMockEvent(createMockEvent(1059, 'gift-wrap-2'));
+			store.__addMockEvent(createAuthenticGiftWrap(mockAuthKey.key!, 'val-2'));
 
 			// Second sync should not publish
 			const result = await syncSecretsToManagedRelay();
@@ -623,16 +868,11 @@ describe('Managed Relay Integration', () => {
 
 	describe('resetManagedRelaySync', () => {
 		it('allows sync to run again after reset', async () => {
+			const sk = generateSecretKey();
+			mockAuthKey.key = sk;
+			mockAuthKey.pubkey = getPublicKey(sk);
 			const store = eventStore as unknown as { __addMockEvent: (e: NostrEvent) => void };
-			store.__addMockEvent({
-				id: 'event-1',
-				kind: 1059,
-				pubkey: 'test',
-				created_at: 123,
-				content: '',
-				tags: [],
-				sig: '',
-			});
+			store.__addMockEvent(wrapSecrets({ KEY: 'val' }, sk, 'project|dev').event as NostrEvent);
 
 			// First sync
 			await syncSecretsToManagedRelay();

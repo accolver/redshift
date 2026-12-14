@@ -22,6 +22,7 @@ export default defineConfig({
 			$lib: path.resolve('./src/lib'),
 			$components: path.resolve('./src/lib/components'),
 			$ui: path.resolve('./src/lib/components/ui'),
+			'$app/navigation': path.resolve('./tests/mocks/app-navigation.ts'),
 		},
 	},
 	resolve: {

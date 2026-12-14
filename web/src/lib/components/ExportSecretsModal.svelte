@@ -18,6 +18,7 @@ import {
 	exportToYaml,
 } from '$lib/models/secrets-export';
 import type { Secret } from '$lib/types/nostr';
+import { getAuthState } from '$lib/stores/auth.svelte';
 import { Check, Copy, Download } from '@lucide/svelte';
 
 interface Props {
@@ -33,6 +34,42 @@ let { open = $bindable(), secrets, projectName, environmentName, onOpenChange }:
 let selectedFormat = $state<ExportFormat>('env');
 let neutralizeCsvFormulas = $state(true);
 let copied = $state(false);
+
+const CLIPBOARD_CLEAR_DELAY_MS = 30_000;
+let copiedResetTimer: ReturnType<typeof setTimeout> | null = null;
+let clipboardClearTimer: ReturnType<typeof setTimeout> | null = null;
+let unmounted = false;
+const auth = $derived(getAuthState());
+
+function clearCopyTimers(clearClipboardNow = false) {
+	if (copiedResetTimer !== null) {
+		clearTimeout(copiedResetTimer);
+		copiedResetTimer = null;
+	}
+	if (clipboardClearTimer !== null) {
+		clearTimeout(clipboardClearTimer);
+		clipboardClearTimer = null;
+		if (clearClipboardNow && typeof navigator !== 'undefined' && navigator.clipboard) {
+			navigator.clipboard.writeText('').catch(() => {});
+		}
+	}
+}
+
+// Clear pending clipboard auto-clear timer on logout (and immediately wipe clipboard) or unmount
+$effect(() => {
+	if (!auth.isConnected && clipboardClearTimer !== null) {
+		clearCopyTimers(true);
+		copied = false;
+	}
+});
+
+$effect(() => {
+	unmounted = false;
+	return () => {
+		unmounted = true;
+		clearCopyTimers(false);
+	};
+});
 
 const formats: { value: ExportFormat; label: string; extension: string; description: string }[] = [
 	{ value: 'env', label: '.env', extension: '.env', description: 'KEY=VALUE format' },
@@ -77,8 +114,16 @@ function handleDownload() {
 
 async function handleCopy() {
 	await navigator.clipboard.writeText(exportedContent());
+	if (unmounted) return;
 	copied = true;
-	setTimeout(() => {
+	clearCopyTimers(false);
+	// Auto-clear clipboard after 30 seconds for security
+	clipboardClearTimer = setTimeout(() => {
+		clipboardClearTimer = null;
+		navigator.clipboard.writeText('').catch(() => {});
+	}, CLIPBOARD_CLEAR_DELAY_MS);
+	copiedResetTimer = setTimeout(() => {
+		copiedResetTimer = null;
 		copied = false;
 	}, 2000);
 }

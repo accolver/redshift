@@ -72,7 +72,12 @@ export async function historyCommand(
 	);
 
 	const auth = await deps.requireCurrentAuth();
-	const manager = deps.createManager(auth);
+	let manager: HistoryManager;
+	try {
+		manager = deps.createManager(auth);
+	} finally {
+		auth.privateKey?.fill(0);
+	}
 	try {
 		manager.connect(projectConfig?.relays ?? (await deps.getRelayUrls()), {
 			authRelays: await getAuthRelays(),

@@ -9,22 +9,33 @@
  */
 
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { MAX_NIP44_CIPHERTEXT_LENGTH, validateNip44CiphertextStructure } from '@redshift/crypto';
 import { ResilientSimplePool } from '@redshift/rate-limiter';
 import { nip44 } from 'nostr-tools';
 import type { Event, EventTemplate } from 'nostr-tools/core';
 import { finalizeEvent, getPublicKey, verifyEvent } from 'nostr-tools/pure';
 
 export const NIP46_KIND = 24133;
-export const MAX_NIP46_PARAM_BYTES = 64 * 1024;
+export const MAX_NIP46_PARAM_BYTES = MAX_NIP44_CIPHERTEXT_LENGTH;
 export const MAX_NIP46_REQUESTS_PER_MINUTE = 120;
+export const MAX_NIP46_UNAUTH_REQUESTS_PER_MINUTE = 20;
+export const MAX_NIP46_GLOBAL_UNAUTH_PER_MINUTE = 60;
 export const MAX_NIP46_EVENT_AGE_SECONDS = 600;
-export const MAX_NIP46_EVENT_CONTENT_BYTES = 128 * 1024;
+export const MAX_NIP46_EVENT_CONTENT_BYTES = MAX_NIP44_CIPHERTEXT_LENGTH;
+export const DEFAULT_NIP46_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_NIP46_TAGS = 16;
+const MAX_NIP46_TAG_ELEMENTS = 8;
+const MAX_NIP46_TAG_VALUE_BYTES = 1024;
+const MAX_NIP46_INVALID_EVENTS_PER_RELAY = 50;
 const MAX_NIP46_CONCURRENCY = 4;
 const MAX_NIP46_QUEUE = 64;
+const MAX_NIP46_UNAUTH_CONCURRENCY = 2;
+const MAX_NIP46_UNAUTH_QUEUE = 16;
 const MAX_TRACKED_CLIENTS = 1024;
 const MAX_REPLAY_ENTRIES = 4096;
 const REPLAY_TTL_MS = 10 * 60 * 1000;
 const HEX_PUBKEY_RE = /^[0-9a-f]{64}$/;
+const TEXT_ENCODER = new TextEncoder();
 
 function safeCompareSecret(provided: string | undefined, expected: string): boolean {
 	if (typeof provided !== 'string') return false;
@@ -35,6 +46,7 @@ function safeCompareSecret(provided: string | undefined, expected: string): bool
 
 export type Nip46Method =
 	| 'connect'
+	| 'logout'
 	| 'get_public_key'
 	| 'sign_event'
 	| 'nip44_encrypt'
@@ -82,16 +94,26 @@ export interface Nip46BunkerHandlerOptions {
 	allowedSignEventKinds?: number[];
 	/** Injectable relay pool for tests. Defaults to resilient NIP-46 transport. */
 	relayPool?: Nip46RelayPool;
+	/** Bounded session lifetime in milliseconds. Defaults to 24 hours. */
+	sessionTtlMs?: number;
+	/** Injectable clock in ms for deterministic TTL/rate-limit tests. */
+	now?: () => number;
 }
 
 export interface Nip46BunkerHandler {
 	getSignerPublicKey(): string;
 	getUserPublicKey(): string;
+	isSessionActive(clientPubkey: string): boolean;
+	isPaired(): boolean;
+	getPairedClient(): string | null;
+	revokeSession(clientPubkey: string): boolean;
+	revokeAllSessions(): void;
 	handleRequest(clientPubkey: string, request: Nip46Request): Promise<Nip46Response>;
 }
 
 const SUPPORTED_METHODS = new Set<Nip46Method>([
 	'connect',
+	'logout',
 	'get_public_key',
 	'sign_event',
 	'nip44_encrypt',
@@ -109,14 +131,50 @@ export function validateNip46TransportEvent(
 	signerPubkey: string,
 	now = Math.floor(Date.now() / 1000),
 ) {
+	if (!event || typeof event !== 'object') return 'invalid NIP-46 event';
+	if (typeof event.id !== 'string' || !HEX_PUBKEY_RE.test(event.id)) {
+		return 'invalid NIP-46 event id';
+	}
+	if (typeof event.pubkey !== 'string' || !HEX_PUBKEY_RE.test(event.pubkey)) {
+		return 'invalid NIP-46 sender pubkey';
+	}
+	if (typeof event.sig !== 'string' || !/^[0-9a-f]{128}$/.test(event.sig)) {
+		return 'invalid NIP-46 event signature format';
+	}
 	if (event.kind !== NIP46_KIND) return 'invalid NIP-46 event kind';
+	if (!Number.isSafeInteger(event.created_at)) return 'invalid NIP-46 event timestamp';
 	if (Math.abs(now - event.created_at) > MAX_NIP46_EVENT_AGE_SECONDS) return 'stale NIP-46 event';
-	if (new TextEncoder().encode(event.content).length > MAX_NIP46_EVENT_CONTENT_BYTES) {
+	if (typeof event.content !== 'string') return 'invalid NIP-46 event content';
+	if (TEXT_ENCODER.encode(event.content).length > MAX_NIP46_EVENT_CONTENT_BYTES) {
 		return 'oversized NIP-46 event';
 	}
-	const recipients = event.tags.filter((tag) => tag[0] === 'p');
-	if (recipients.length !== 1 || recipients[0]?.[1] !== signerPubkey) {
+	if (!Array.isArray(event.tags) || event.tags.length > MAX_NIP46_TAGS) {
+		return 'NIP-46 event tags exceed bounds';
+	}
+	const recipients: string[] = [];
+	for (const tag of event.tags) {
+		if (!Array.isArray(tag) || tag.length > MAX_NIP46_TAG_ELEMENTS) {
+			return 'NIP-46 event tag exceeds element bounds';
+		}
+		for (const item of tag) {
+			if (
+				typeof item !== 'string' ||
+				TEXT_ENCODER.encode(item).length > MAX_NIP46_TAG_VALUE_BYTES
+			) {
+				return 'NIP-46 event tag value exceeds bounds';
+			}
+		}
+		if (tag[0] === 'p') {
+			recipients.push(tag[1] ?? '');
+		}
+	}
+	if (recipients.length !== 1 || recipients[0] !== signerPubkey) {
 		return 'invalid NIP-46 recipient';
+	}
+	try {
+		validateNip44CiphertextStructure(event.content);
+	} catch {
+		return 'invalid NIP-44 ciphertext';
 	}
 	return null;
 }
@@ -201,6 +259,7 @@ export function decryptNip46Message(
 	content: string,
 ): Nip46Request | Nip46Response {
 	validateSecretKey(secretKey, 'secretKey');
+	validateNip44CiphertextStructure(content);
 	const conversationKey = nip44.v2.utils.getConversationKey(secretKey, senderPubkey);
 	const plaintext = nip44.v2.decrypt(content, conversationKey);
 	const parsed: unknown = JSON.parse(plaintext);
@@ -328,64 +387,99 @@ export function createNip46BunkerHandler(options: Nip46BunkerHandlerOptions): Ni
 	const signerPubkey = getPublicKey(options.signerSecretKey);
 	const userPubkey = getPublicKey(options.userSecretKey);
 	const allowedSignEventKinds = new Set(options.allowedSignEventKinds ?? [13, 22242]);
-	const sessions = new Set<string>();
+	const sessionTtlMs = options.sessionTtlMs ?? DEFAULT_NIP46_SESSION_TTL_MS;
+	const nowMs = options.now ?? (() => Date.now());
+	const sessions = new Map<string, number>();
 	const permissionsByClient = new Map<string, SessionPermissions>();
-	const requestWindows = new Map<string, { startedAt: number; count: number }>();
-	const seenRequestIds = new Map<string, number>();
+	const authRequestWindows = new Map<string, { startedAt: number; count: number }>();
+	const unauthRequestWindows = new Map<string, { startedAt: number; count: number }>();
+	const authSeenRequestIds = new Map<string, number>();
+	const unauthSeenRequestIds = new Map<string, number>();
 	let secretConsumedBy: string | null = null;
 
-	function consumeRequestCapacity(clientPubkey: string) {
-		const now = Date.now();
-		if (requestWindows.size >= MAX_TRACKED_CLIENTS && !requestWindows.has(clientPubkey)) {
-			for (const [key, entry] of requestWindows) {
-				if (now - entry.startedAt >= 60_000) requestWindows.delete(key);
+	function isSessionActive(clientPubkey: string): boolean {
+		const expiresAt = sessions.get(clientPubkey);
+		if (expiresAt === undefined) return false;
+		if (nowMs() >= expiresAt) {
+			sessions.delete(clientPubkey);
+			permissionsByClient.delete(clientPubkey);
+			return false;
+		}
+		return true;
+	}
+
+	function revokeSession(clientPubkey: string): boolean {
+		const existed = sessions.delete(clientPubkey);
+		permissionsByClient.delete(clientPubkey);
+		return existed;
+	}
+
+	function revokeAllSessions(): void {
+		sessions.clear();
+		permissionsByClient.clear();
+	}
+
+	function consumeRequestCapacity(clientPubkey: string, authenticated: boolean) {
+		const now = nowMs();
+		const windows = authenticated ? authRequestWindows : unauthRequestWindows;
+		const limit = authenticated
+			? MAX_NIP46_REQUESTS_PER_MINUTE
+			: MAX_NIP46_UNAUTH_REQUESTS_PER_MINUTE;
+		if (windows.size >= MAX_TRACKED_CLIENTS && !windows.has(clientPubkey)) {
+			for (const [key, entry] of windows) {
+				if (now - entry.startedAt >= 60_000) windows.delete(key);
 			}
-			while (requestWindows.size >= MAX_TRACKED_CLIENTS) {
-				const oldest = requestWindows.keys().next().value;
+			while (windows.size >= MAX_TRACKED_CLIENTS) {
+				const oldest = windows.keys().next().value;
 				if (oldest === undefined) break;
-				requestWindows.delete(oldest);
+				windows.delete(oldest);
 			}
 		}
-		const current = requestWindows.get(clientPubkey);
+		const current = windows.get(clientPubkey);
 		const window =
 			!current || now - current.startedAt >= 60_000 ? { startedAt: now, count: 0 } : current;
 		window.count++;
-		requestWindows.delete(clientPubkey);
-		requestWindows.set(clientPubkey, window);
-		return window.count <= MAX_NIP46_REQUESTS_PER_MINUTE;
+		windows.delete(clientPubkey);
+		windows.set(clientPubkey, window);
+		return window.count <= limit;
 	}
 
-	function recordRequestId(clientPubkey: string, requestId: string): boolean {
-		const now = Date.now();
+	function recordRequestId(
+		clientPubkey: string,
+		requestId: string,
+		authenticated: boolean,
+	): boolean {
+		const now = nowMs();
+		const seenTable = authenticated ? authSeenRequestIds : unauthSeenRequestIds;
 		const key = `${clientPubkey}:${requestId}`;
-		const seenAt = seenRequestIds.get(key);
+		const seenAt = seenTable.get(key);
 		if (seenAt !== undefined && now - seenAt < REPLAY_TTL_MS) {
 			return false;
 		}
-		if (seenRequestIds.size >= MAX_REPLAY_ENTRIES) {
-			for (const [entryKey, ts] of seenRequestIds) {
-				if (now - ts >= REPLAY_TTL_MS) seenRequestIds.delete(entryKey);
+		if (seenTable.size >= MAX_REPLAY_ENTRIES) {
+			for (const [entryKey, ts] of seenTable) {
+				if (now - ts >= REPLAY_TTL_MS) seenTable.delete(entryKey);
 			}
-			while (seenRequestIds.size >= MAX_REPLAY_ENTRIES) {
-				const oldest = seenRequestIds.keys().next().value;
+			while (seenTable.size >= MAX_REPLAY_ENTRIES) {
+				const oldest = seenTable.keys().next().value;
 				if (oldest === undefined) break;
-				seenRequestIds.delete(oldest);
+				seenTable.delete(oldest);
 			}
 		}
-		seenRequestIds.delete(key);
-		seenRequestIds.set(key, now);
+		seenTable.delete(key);
+		seenTable.set(key, now);
 		return true;
 	}
 
 	function requireSession(clientPubkey: string): Nip46Response | null {
-		if (!sessions.has(clientPubkey)) {
+		if (!isSessionActive(clientPubkey)) {
 			return { id: '', error: 'not connected' };
 		}
 		return null;
 	}
 
 	function requirePermission(clientPubkey: string, method: Nip46Method, kind?: number): void {
-		if (method === 'ping') return;
+		if (method === 'ping' || method === 'logout') return;
 		const permissions = permissionsByClient.get(clientPubkey);
 		if (!permissions) throw new Error('not connected');
 		if (method === 'sign_event') {
@@ -406,6 +500,9 @@ export function createNip46BunkerHandler(options: Nip46BunkerHandlerOptions): Ni
 		switch (request.method) {
 			case 'ping':
 				return { id: request.id, result: 'pong' };
+			case 'logout':
+				revokeSession(clientPubkey);
+				return { id: request.id, result: 'ack' };
 			case 'get_public_key':
 				requirePermission(clientPubkey, 'get_public_key');
 				return { id: request.id, result: userPubkey };
@@ -467,6 +564,11 @@ export function createNip46BunkerHandler(options: Nip46BunkerHandlerOptions): Ni
 	return {
 		getSignerPublicKey: () => signerPubkey,
 		getUserPublicKey: () => userPubkey,
+		isSessionActive,
+		isPaired: () => secretConsumedBy !== null,
+		getPairedClient: () => secretConsumedBy,
+		revokeSession,
+		revokeAllSessions,
 		async handleRequest(clientPubkey, request) {
 			if (!/^[0-9a-f]{64}$/.test(clientPubkey)) {
 				return { id: '', error: 'client pubkey must be lowercase 64-hex' };
@@ -475,21 +577,21 @@ export function createNip46BunkerHandler(options: Nip46BunkerHandlerOptions): Ni
 			if (request.id.length > 128) {
 				return { id: '', error: 'request id must contain at most 128 characters' };
 			}
+			const authenticated = isSessionActive(clientPubkey);
 			if (
 				!Array.isArray(request.params) ||
 				request.params.length > 8 ||
 				request.params.some(
 					(param) =>
-						typeof param !== 'string' ||
-						new TextEncoder().encode(param).length > MAX_NIP46_PARAM_BYTES,
+						typeof param !== 'string' || TEXT_ENCODER.encode(param).length > MAX_NIP46_PARAM_BYTES,
 				)
 			) {
 				return { id: request.id, error: 'request parameters exceed NIP-46 limits' };
 			}
-			if (!consumeRequestCapacity(clientPubkey)) {
+			if (!consumeRequestCapacity(clientPubkey, authenticated)) {
 				return { id: request.id, error: 'rate-limited: too many NIP-46 requests' };
 			}
-			if (!recordRequestId(clientPubkey, request.id)) {
+			if (!recordRequestId(clientPubkey, request.id, authenticated)) {
 				return { id: request.id, error: 'duplicate request id' };
 			}
 			if (!isSupportedMethod(request.method)) {
@@ -503,21 +605,25 @@ export function createNip46BunkerHandler(options: Nip46BunkerHandlerOptions): Ni
 					if (requestedSignerPubkey && requestedSignerPubkey !== signerPubkey) {
 						return { id: request.id, error: 'connect requested the wrong signer pubkey' };
 					}
-					if (sessions.has(clientPubkey)) {
+					if (isSessionActive(clientPubkey)) {
 						return { id: request.id, result: 'ack' };
 					}
 					if (!safeCompareSecret(providedSecret, options.secret)) {
 						return { id: request.id, error: 'invalid bunker secret' };
 					}
-					if (secretConsumedBy && secretConsumedBy !== clientPubkey) {
+					if (secretConsumedBy !== null) {
 						return { id: request.id, error: 'bunker secret has already been used' };
 					}
 					secretConsumedBy = clientPubkey;
-					sessions.add(clientPubkey);
+					sessions.set(clientPubkey, nowMs() + sessionTtlMs);
 					permissionsByClient.set(
 						clientPubkey,
 						parsePermissions(requestedPermissions, allowedSignEventKinds),
 					);
+					// Carry the initial connect request into the authenticated replay & rate-limit tables
+					// so its request ID cannot be replayed once authenticated.
+					consumeRequestCapacity(clientPubkey, true);
+					recordRequestId(clientPubkey, request.id, true);
 					return { id: request.id, result: 'ack' };
 				}
 
@@ -540,30 +646,125 @@ export function startNip46BunkerService(options: Nip46BunkerHandlerOptions): Nip
 	const handler = createNip46BunkerHandler(options);
 	const pool = options.relayPool ?? (new ResilientSimplePool() as Nip46RelayPool);
 	const signerPubkey = handler.getSignerPublicKey();
-	const tasks = new BoundedTaskQueue(MAX_NIP46_CONCURRENCY, MAX_NIP46_QUEUE);
-	const seenEventIds = new Set<string>();
+	const nowMs = options.now ?? (() => Date.now());
+	const authTasks = new BoundedTaskQueue(MAX_NIP46_CONCURRENCY, MAX_NIP46_QUEUE);
+	const unauthTasks = new BoundedTaskQueue(MAX_NIP46_UNAUTH_CONCURRENCY, MAX_NIP46_UNAUTH_QUEUE);
+	const authSeenEventIds = new Set<string>();
+	const unauthSeenEventIds = new Set<string>();
+	const preCryptoWindows = new Map<string, { startedAt: number; count: number }>();
+	let globalUnauthWindow = { startedAt: nowMs(), count: 0 };
+	const relayInvalidCounts = new Map<string, number>();
+	const quarantinedRelays = new Set<string>();
+	const subs = new Map<string, { close(): void }>();
 	let closed = false;
 	let closePromise: Promise<void> | null = null;
 
-	const sub = pool.subscribeMany(
-		options.relays,
-		{
-			kinds: [NIP46_KIND],
-			'#p': [signerPubkey],
-		},
-		{
-			onevent: (event) => {
-				if (closed) return;
-				if (seenEventIds.has(event.id)) return;
-				const transportError = validateNip46TransportEvent(event, signerPubkey);
-				if (transportError || !verifyEvent(event)) return;
-				if (seenEventIds.size >= MAX_REPLAY_ENTRIES) {
-					const oldest = seenEventIds.values().next().value;
-					if (oldest !== undefined) seenEventIds.delete(oldest);
+	function consumePreCryptoBudget(senderPubkey: string, authenticated: boolean): boolean {
+		const now = nowMs();
+		if (!authenticated) {
+			if (now - globalUnauthWindow.startedAt >= 60_000) {
+				globalUnauthWindow = { startedAt: now, count: 0 };
+			}
+			globalUnauthWindow.count++;
+			if (globalUnauthWindow.count > MAX_NIP46_GLOBAL_UNAUTH_PER_MINUTE) {
+				return false;
+			}
+		}
+		const limit = authenticated
+			? MAX_NIP46_REQUESTS_PER_MINUTE
+			: MAX_NIP46_UNAUTH_REQUESTS_PER_MINUTE;
+		if (preCryptoWindows.size >= MAX_TRACKED_CLIENTS && !preCryptoWindows.has(senderPubkey)) {
+			for (const [key, entry] of preCryptoWindows) {
+				if (now - entry.startedAt >= 60_000) preCryptoWindows.delete(key);
+			}
+			while (preCryptoWindows.size >= MAX_TRACKED_CLIENTS) {
+				const oldest = preCryptoWindows.keys().next().value;
+				if (oldest === undefined) break;
+				preCryptoWindows.delete(oldest);
+			}
+		}
+		const existing = preCryptoWindows.get(senderPubkey);
+		const window =
+			!existing || now - existing.startedAt >= 60_000 ? { startedAt: now, count: 0 } : existing;
+		window.count++;
+		preCryptoWindows.delete(senderPubkey);
+		preCryptoWindows.set(senderPubkey, window);
+		return window.count <= limit;
+	}
+
+	function recordInvalidFromRelay(relay: string): void {
+		const count = (relayInvalidCounts.get(relay) ?? 0) + 1;
+		relayInvalidCounts.set(relay, count);
+		if (count >= MAX_NIP46_INVALID_EVENTS_PER_RELAY) {
+			quarantinedRelays.add(relay);
+			const sub = subs.get(relay);
+			if (sub) {
+				subs.delete(relay);
+				try {
+					sub.close();
+				} catch {
+					// Ignore close errors
 				}
-				seenEventIds.add(event.id);
-				return tasks
-					.run(async () => {
+			}
+		}
+	}
+
+	function recordSeenEventId(seenSet: Set<string>, eventId: string): void {
+		if (seenSet.size >= MAX_REPLAY_ENTRIES) {
+			const oldest = seenSet.values().next().value;
+			if (oldest !== undefined) seenSet.delete(oldest);
+		}
+		seenSet.add(eventId);
+	}
+
+	const uniqueRelays = [...new Set(options.relays)];
+	for (const relay of uniqueRelays) {
+		const sub = pool.subscribeMany(
+			[relay],
+			{
+				kinds: [NIP46_KIND],
+				'#p': [signerPubkey],
+			},
+			{
+				onevent: (event) => {
+					if (closed || quarantinedRelays.has(relay)) return;
+
+					// 1. Cheap shape, tag, timestamp, and NIP-44 ciphertext structure checks BEFORE any crypto.
+					const transportError = validateNip46TransportEvent(
+						event,
+						signerPubkey,
+						Math.floor(nowMs() / 1000),
+					);
+					if (transportError) {
+						recordInvalidFromRelay(relay);
+						return;
+					}
+
+					// 2. Reject non-session senders early once pairing secret has been consumed.
+					const isActiveSession = handler.isSessionActive(event.pubkey);
+					if (handler.isPaired() && !isActiveSession) {
+						return;
+					}
+
+					// 3. Check isolated replay cache before Schnorr verification or ECDH.
+					const seenSet = isActiveSession ? authSeenEventIds : unauthSeenEventIds;
+					if (seenSet.has(event.id)) return;
+
+					// 4. Enforce pre-crypto per-pubkey and global rate limits before verifyEvent/ECDH.
+					if (!consumePreCryptoBudget(event.pubkey, isActiveSession)) {
+						return;
+					}
+
+					// 5. Verify Schnorr signature only after passing all cheap pre-crypto gates.
+					if (!verifyEvent(event)) {
+						recordInvalidFromRelay(relay);
+						return;
+					}
+
+					// 6. Route authenticated and unauthenticated work to isolated queues and record
+					//    event.id only once accepted by the queue so dropped frames can be retried.
+					const queue = isActiveSession ? authTasks : unauthTasks;
+					const taskPromise = queue.run(async () => {
 						try {
 							if (closed) return;
 							const decrypted = decryptNip46Message(
@@ -573,8 +774,23 @@ export function startNip46BunkerService(options: Nip46BunkerHandlerOptions): Nip
 							);
 							if (!isNip46Request(decrypted)) return;
 
+							// Drop unauthenticated non-connect traffic silently without signing/publishing.
+							const activeBefore = handler.isSessionActive(event.pubkey);
+							if (!activeBefore && decrypted.method !== 'connect') {
+								return;
+							}
+
 							const response = await handler.handleRequest(event.pubkey, decrypted);
 							if (closed) return;
+
+							// Drop unauthorized or rate-limited failures silently without running
+							// encryptNip46Message, finalizeEvent, or publishing to relays.
+							if (response.error) {
+								if (!activeBefore || response.error.startsWith('rate-limited:')) {
+									return;
+								}
+							}
+
 							const encryptedResponse = encryptNip46Message(
 								options.signerSecretKey,
 								event.pubkey,
@@ -585,7 +801,7 @@ export function startNip46BunkerService(options: Nip46BunkerHandlerOptions): Nip
 									kind: NIP46_KIND,
 									content: encryptedResponse,
 									tags: [['p', event.pubkey]],
-									created_at: Math.floor(Date.now() / 1000),
+									created_at: Math.floor(nowMs() / 1000),
 								},
 								options.signerSecretKey,
 							);
@@ -598,23 +814,37 @@ export function startNip46BunkerService(options: Nip46BunkerHandlerOptions): Nip
 						} catch {
 							// Ignore malformed or unrelated NIP-46 events on shared relays.
 						}
-					})
-					.catch(() => {
-						// Drop requests when the bounded service queue is full or closed.
 					});
+
+					recordSeenEventId(seenSet, event.id);
+					return taskPromise.catch(() => {
+						// Queue was full or closed — remove from seenSet so a legitimate retry is not poisoned.
+						seenSet.delete(event.id);
+					});
+				},
 			},
-		},
-	);
+		);
+		subs.set(relay, sub);
+	}
 
 	return {
 		close() {
 			if (!closePromise) {
 				closePromise = (async () => {
 					closed = true;
-					sub.close();
-					await tasks.close();
+					for (const sub of subs.values()) {
+						try {
+							sub.close();
+						} catch {
+							// Ignore close errors
+						}
+					}
+					subs.clear();
+					await Promise.all([authTasks.close(), unauthTasks.close()]);
 					if (pool.destroy) pool.destroy();
 					else pool.close(options.relays);
+					options.signerSecretKey.fill(0);
+					options.userSecretKey.fill(0);
 				})();
 			}
 			return closePromise;

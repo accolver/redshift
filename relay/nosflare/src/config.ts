@@ -14,11 +14,24 @@ export const RELAY_ACCESS_PRICE_SATS = 12121;
 export const AUTH_REQUIRED = true;
 export const AUTH_TIMEOUT_MS = 600000; // 10 minutes
 export const MAX_PREAUTH_HANDSHAKE_MS = 30000; // 30 seconds to complete NIP-42 AUTH
+export const MAX_AUTH_ATTEMPTS = 5;
 export const MAX_PRINCIPAL_SUBSCRIPTIONS = 100;
+export const MAX_FILTERS_PER_REQ = 10;
+export const MAX_FILTER_IDS = 64;
+export const MAX_FILTER_AUTHORS = 64;
+export const MAX_FILTER_LIMIT = 500;
+export const MAX_SUBSCRIPTION_BYTES = 4096;
+export const MAX_AGGREGATE_SUBSCRIPTION_BYTES = 8 * 1024 * 1024;
 export const MAX_MESSAGE_LENGTH = 524288;
 export const MAX_EVENT_TAGS = 100;
 export const MAX_CONTENT_LENGTH = 70000;
 export const MAX_TAG_VALUE_LENGTH = 1024;
+export const MAX_PRINCIPAL_STORED_EVENTS = 10000;
+export const MAX_AUTH_CONNECTIONS_PER_CLIENT = 25;
+export const MAX_GLOBAL_AUTH_CONNECTIONS = 5000;
+export const MAX_QUERY_CACHE_BYTES = 8 * 1024 * 1024;
+export const MAX_QUERY_CACHE_ENTRY_BYTES = 1 * 1024 * 1024;
+export const MAX_QUERY_CACHE_INDEX_ENTRIES = 10000;
 
 // Relay info
 export const relayInfo: RelayInfo = {
@@ -74,7 +87,10 @@ export const allowedTags = new Set<string>([]);
 // Rate limiting
 export const PUBKEY_RATE_LIMIT = { rate: 50 / 60000, capacity: 50 };
 export const REQ_RATE_LIMIT = { rate: 500 / 60000, capacity: 500 };
-export const excludedRateLimitKinds = new Set<number>([3, 10002]);
+export const PREAUTH_RATE_LIMIT = { rate: 10 / 60000, capacity: 10 };
+export const IP_PUBLISH_RATE_LIMIT = { rate: 150 / 60000, capacity: 150 };
+export const IP_REQ_RATE_LIMIT = { rate: 1500 / 60000, capacity: 1500 };
+export const excludedRateLimitKinds = new Set<number>([]);
 
 // Database pruning — disabled because kind 1059 is both the only allowed kind
 // and protected from indiscriminate FIFO deletion to prevent silent secret loss.

@@ -20,7 +20,14 @@ import {
 	type SecretPublication,
 	type SecretStateSnapshot,
 	getNextSecretTimestamp,
+	validateInjectableSecretName,
 } from '../lib/secret-manager';
+import {
+	validateEnvironment,
+	validateProjectId,
+	validateSecretKey,
+	validateSecretValue,
+} from '../lib/validation';
 import type { RequiredAuth } from './login';
 import { requireAuth } from './login';
 
@@ -100,7 +107,12 @@ async function createBackup(options: BackupOptions, deps: BackupCommandDependenc
 		throw new ValidationError('Backup passphrases do not match');
 	}
 	const auth = await deps.requireCurrentAuth();
-	const manager = deps.createManager(auth);
+	let manager: BackupManager;
+	try {
+		manager = deps.createManager(auth);
+	} finally {
+		auth.privateKey?.fill(0);
+	}
 	try {
 		manager.connect(await deps.getRelayUrls(), { authRelays: await getAuthRelays() });
 		const states = await manager.fetchAllSecretStates();
@@ -135,7 +147,11 @@ async function restoreBackup(options: BackupOptions, deps: BackupCommandDependen
 			throw new BackupError('Backup authentication or validation failed', 'decrypt', error);
 		}
 		const auth = await deps.requireCurrentAuth();
-		manager = deps.createManager(auth);
+		try {
+			manager = deps.createManager(auth);
+		} finally {
+			auth.privateKey?.fill(0);
+		}
 		const targetPubkey = manager.getPublicKey();
 		if (payload.sourcePubkey !== targetPubkey && !options.allowIdentityChange) {
 			throw new BackupError(
@@ -256,6 +272,45 @@ function preflightRestore(
 	const conflicts: string[] = [];
 	let noOpCount = 0;
 	for (const entry of payload.entries) {
+		const projectValidation = validateProjectId(entry.project);
+		if (!projectValidation.valid) {
+			throw new BackupError(
+				`Invalid project ID "${entry.project}" in backup: ${projectValidation.error}`,
+				'restore',
+			);
+		}
+		const envValidation = validateEnvironment(entry.environment);
+		if (!envValidation.valid) {
+			throw new BackupError(
+				`Invalid environment "${entry.environment}" in backup: ${envValidation.error}`,
+				'restore',
+			);
+		}
+		for (const [key, value] of entry.secrets) {
+			const keyValidation = validateSecretKey(key);
+			if (!keyValidation.valid) {
+				throw new BackupError(
+					`Invalid secret key "${key}" in ${entry.project}/${entry.environment}: ${keyValidation.error}`,
+					'restore',
+				);
+			}
+			try {
+				validateInjectableSecretName(key);
+			} catch (error) {
+				throw new BackupError(
+					`Disallowed secret key "${key}" in ${entry.project}/${entry.environment}`,
+					'restore',
+					error,
+				);
+			}
+			const valueValidation = validateSecretValue(value);
+			if (!valueValidation.valid) {
+				throw new BackupError(
+					`Invalid secret value for "${key}" in ${entry.project}/${entry.environment}: ${valueValidation.error}`,
+					'restore',
+				);
+			}
+		}
 		const dTag = `${entry.project}|${entry.environment}`;
 		const observed = destination.get(dTag);
 		const secrets = Object.fromEntries(entry.secrets) as SecretBundle;

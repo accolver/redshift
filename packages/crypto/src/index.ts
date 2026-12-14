@@ -65,9 +65,11 @@ export {
 export {
 	MAX_RELAY_CONTENT_LENGTH,
 	PerRelayObservationBudget,
+	RelayEventShapeError,
 	RelayObservationBudget,
 	RelayObservationLimitError,
 	measureRelayEvent,
+	type PerRelayObservationBudgetOptions,
 } from './relay-budget.js';
 
 export {
@@ -121,7 +123,20 @@ export type {
 } from './types.js';
 
 // Validation
-export { validateSlug, normalizeSlug, type ValidationResult } from './validation.js';
+export {
+	RESERVED_SECRET_KEYS,
+	isReservedSecretKey,
+	normalizeSecretKey,
+	normalizeSlug,
+	validateEnvironmentSlug,
+	validateSecretKey,
+	validateSecretValue,
+	validateSlug,
+	type ValidationResult,
+} from './validation.js';
+
+// Relay URL & SSRF helpers
+export { isLocalhostHostname, isPrivateOrLinkLocalIpLiteral } from './relay-url.js';
 
 // Constants
 export { NostrKinds, REDSHIFT_TYPE_TAG, DEFAULT_RELAYS } from './types.js';

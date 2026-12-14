@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, describe, expect, it } from 'bun:test';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { nip19 } from 'nostr-tools';
@@ -77,17 +77,14 @@ describe('compiled relay publication recovery', () => {
 		unavailableEndpoints.push(unavailableEndpoint);
 		const offlinePort = unavailableEndpoint.port;
 		const offlineUrl = unavailableEndpoint.url;
+		await mkdir(configDir, { recursive: true, mode: 0o700 });
+		await writeFile(
+			join(configDir, 'config.json'),
+			JSON.stringify({ relays: [accepted.url, rejected.url, offlineUrl] }, null, 2),
+		);
 		await writeFile(
 			join(root, 'redshift.yaml'),
-			[
-				'project: recovery-project',
-				'environment: dev',
-				'relays:',
-				`  - ${accepted.url}`,
-				`  - ${rejected.url}`,
-				`  - ${offlineUrl}`,
-				'',
-			].join('\n'),
+			['project: recovery-project', 'environment: dev', ''].join('\n'),
 		);
 		const nsec = nip19.nsecEncode(generateSecretKey());
 

@@ -10,13 +10,20 @@ import {
 	hasNip07Extension,
 	restoreAuth,
 } from '$lib/stores/auth.svelte';
-import { getProjectsState, subscribeToProjects, unsubscribeFromProjects } from '$lib/stores/projects.svelte';
+import {
+	getProjectsState,
+	resetProjectsStore,
+	subscribeToProjects,
+	unsubscribeFromProjects,
+} from '$lib/stores/projects.svelte';
+import { resetSecretsStore, unsubscribeFromSecrets } from '$lib/stores/secrets.svelte';
 import {
 	connectAndSync,
 	disconnect as nostrDisconnect,
 	getRelayState,
 	DEFAULT_RELAYS,
 	getRelaysForUser,
+	isManagedRelayUrl,
 	MANAGED_RELAY,
 	syncSecretsToManagedRelay,
 } from '$lib/stores/nostr.svelte';
@@ -78,6 +85,25 @@ const relayStatusInfo = $derived(() => {
 
 // Track the pubkey we've connected with to avoid re-subscribing
 let lastConnectedPubkey: string | null = null;
+// Monotonic generation token guarding async relay discovery and managed-relay sync timers
+let layoutSessionGeneration = 0;
+let managedSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearManagedSyncTimer() {
+	if (managedSyncTimer !== null) {
+		clearTimeout(managedSyncTimer);
+		managedSyncTimer = null;
+	}
+}
+
+function teardownAdminSession() {
+	layoutSessionGeneration += 1;
+	clearManagedSyncTimer();
+	unsubscribeFromSecrets();
+	resetSecretsStore();
+	resetProjectsStore();
+	nostrDisconnect();
+}
 
 // Subscribe to projects when authenticated
 // Only track auth.isConnected and auth.pubkey, not the comparison variable
@@ -89,19 +115,35 @@ $effect(() => {
 		// Read lastConnectedPubkey without tracking to avoid self-referential loop
 		const lastPubkey = untrack(() => lastConnectedPubkey);
 		if (lastPubkey !== pubkey) {
+			// On direct non-null account switch, tear down previous user's stores & sockets first.
+			if (lastPubkey !== null) {
+				teardownAdminSession();
+			}
 			lastConnectedPubkey = pubkey;
+			const sessionGeneration = ++layoutSessionGeneration;
+			clearManagedSyncTimer();
 			restorePublicationRecovery(pubkey);
+
+			let cancelled = false;
 			// Connect to relays (check for managed relay access first)
-			(async () => {
+			void (async () => {
 				const relays = await getRelaysForUser(pubkey);
-				const hasManagedAccess = relays.includes(MANAGED_RELAY);
+				if (cancelled || sessionGeneration !== layoutSessionGeneration) return;
+				const liveAuth = getAuthState();
+				if (!liveAuth.isConnected || liveAuth.pubkey !== pubkey) return;
+
+				const hasManagedAccess = relays.some((relay) => isManagedRelayUrl(relay));
 				connectAndSync(pubkey, relays);
 
-				// If user has managed relay access, sync existing secrets after initial load
+				// If user has managed relay access, sync existing verified secrets after initial load
 				if (hasManagedAccess) {
-					// Wait for initial sync from other relays before republishing
-					setTimeout(async () => {
-						const result = await syncSecretsToManagedRelay();
+					clearManagedSyncTimer();
+					managedSyncTimer = setTimeout(async () => {
+						managedSyncTimer = null;
+						if (cancelled || sessionGeneration !== layoutSessionGeneration) return;
+						const currentAuth = getAuthState();
+						if (!currentAuth.isConnected || currentAuth.pubkey !== pubkey) return;
+						const result = await syncSecretsToManagedRelay(pubkey);
 						if (result.synced > 0) {
 							console.log(`Synced ${result.synced} secrets to managed relay`);
 						}
@@ -110,39 +152,52 @@ $effect(() => {
 			})();
 			// Subscribe to projects from EventStore
 			subscribeToProjects();
+
+			return () => {
+				cancelled = true;
+				clearManagedSyncTimer();
+			};
 		}
 	} else {
 		// Cleanup when disconnected
 		const lastPubkey = untrack(() => lastConnectedPubkey);
 		if (lastPubkey !== null) {
 			lastConnectedPubkey = null;
-			unsubscribeFromProjects();
-			nostrDisconnect();
+			teardownAdminSession();
 		}
 	}
 });
 
 onMount(() => {
 	hasExtension = hasNip07Extension();
+	let unmounted = false;
 
-	// Try to restore from session storage first (for nsec), then auto-connect with NIP-07
-	restoreAuth().then(async (restored) => {
-		// If not restored and NIP-07 extension is available, auto-connect
-		if (!restored && hasExtension) {
-			await connectWithNip07();
-		}
-		// Mark auth restoration as complete
+	if (getAuthState().isConnected) {
 		isRestoringAuth = false;
-	});
+	} else {
+		// Try to restore from session storage first (for nsec/bunker), then auto-connect with NIP-07
+		restoreAuth().then(async (restored) => {
+			if (unmounted) return;
+			// If not restored and NIP-07 extension is available, auto-connect
+			if (!restored && hasExtension && !getAuthState().isConnected) {
+				await connectWithNip07();
+			}
+			// Mark auth restoration as complete
+			if (!unmounted) {
+				isRestoringAuth = false;
+			}
+		});
+	}
 
 	// Add global keyboard shortcut listener
 	window.addEventListener('keydown', handleGlobalKeydown);
 
 	// Cleanup on unmount
 	return () => {
+		unmounted = true;
 		window.removeEventListener('keydown', handleGlobalKeydown);
-		unsubscribeFromProjects();
-		nostrDisconnect();
+		lastConnectedPubkey = null;
+		teardownAdminSession();
 	};
 });
 
@@ -222,7 +277,8 @@ function getDisplayName(pubkey: string): string {
 									class="flex w-full cursor-pointer items-center gap-2 rounded-sm px-3 py-2 text-sm text-destructive transition-colors hover:bg-destructive/10"
 									onclick={async () => {
 										dropdownOpen = false;
-										nostrDisconnect();
+										lastConnectedPubkey = null;
+										teardownAdminSession();
 										await authDisconnect();
 										await goto('/');
 									}}
@@ -234,7 +290,7 @@ function getDisplayName(pubkey: string): string {
 						{/if}
 					</div>
 				{:else}
-					<Button size="sm" onclick={() => (loginDialogOpen = true)}>
+					<Button size="sm" disabled={isRestoringAuth} onclick={() => (loginDialogOpen = true)}>
 						Connect
 					</Button>
 				{/if}

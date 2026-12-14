@@ -126,9 +126,14 @@ export interface WebSocketSession {
 	subscriptions: Map<string, NostrFilter[]>;
 	pubkeyRateLimiter: RateLimiter;
 	reqRateLimiter: RateLimiter;
+	preAuthRateLimiter: RateLimiter;
 	bookmark: string;
 	host: string;
 	relayUrl: string;
+	connectedAt: number;
+	clientKey?: string;
+	authFailures: number;
+	closed?: boolean;
 	// NIP-42 Authentication. A socket is permanently bound to one principal.
 	challenge?: string;
 	authenticatedPubkey?: string;
@@ -158,8 +163,8 @@ export class RateLimiter {
 
 	private refill(): void {
 		const now = Date.now();
-		const elapsedTime = now - this.lastRefillTime;
-		const tokensToAdd = Math.floor(elapsedTime * this.fillRate);
+		const elapsedTime = Math.max(0, now - this.lastRefillTime);
+		const tokensToAdd = elapsedTime * this.fillRate;
 		this.tokens = Math.min(this.capacity, this.tokens + tokensToAdd);
 		this.lastRefillTime = now;
 	}

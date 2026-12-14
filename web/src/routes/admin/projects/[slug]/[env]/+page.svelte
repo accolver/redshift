@@ -52,6 +52,7 @@ import {
 	DropdownMenuTrigger,
 } from '$lib/components/ui/dropdown-menu';
 import { Input } from '$lib/components/ui/input';
+import { normalizeSecretKey, validateSecretKey, validateSecretValue } from '$lib/crypto';
 import { getAuthState, isAuthRestorationAttempted, supportsEncryption } from '$lib/stores/auth.svelte';
 import { deleteEnvironment, deleteProject, getProjectsState } from '$lib/stores/projects.svelte';
 import {
@@ -628,10 +629,27 @@ async function handleImportSecrets(importedSecrets: Secret[], mode: 'merge' | 'r
 		return;
 	}
 
+	// Validate every imported secret key and value up front before modifying or replacing secrets.
+	const validatedSecrets: Secret[] = [];
+	for (const secret of importedSecrets) {
+		const normalizedKey = normalizeSecretKey(secret.key);
+		const keyCheck = validateSecretKey(normalizedKey);
+		if (!keyCheck.valid) {
+			console.error(`Rejected invalid imported secret key "${secret.key}":`, keyCheck.error);
+			return;
+		}
+		const valueCheck = validateSecretValue(secret.value);
+		if (!valueCheck.valid) {
+			console.error(`Rejected invalid imported secret value for "${normalizedKey}":`, valueCheck.error);
+			return;
+		}
+		validatedSecrets.push({ key: normalizedKey, value: secret.value });
+	}
+
 	try {
 		if (mode === 'replace') {
 			// Delete existing secrets that aren't in the import
-			const importedKeys = new Set(importedSecrets.map((s) => s.key));
+			const importedKeys = new Set(validatedSecrets.map((s) => s.key));
 			for (const existing of secretsState.secrets) {
 				if (!importedKeys.has(existing.key)) {
 					await deleteSecret(existing.key);
@@ -639,8 +657,8 @@ async function handleImportSecrets(importedSecrets: Secret[], mode: 'merge' | 'r
 			}
 		}
 
-		// Add/update all imported secrets
-		for (const secret of importedSecrets) {
+		// Add/update all validated imported secrets
+		for (const secret of validatedSecrets) {
 			await setSecret(secret.key, secret.value);
 		}
 	} catch (err) {

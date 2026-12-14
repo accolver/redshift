@@ -1,6 +1,8 @@
 import { validateGiftWrapEnvelope } from '$lib/crypto';
 import {
 	PUBLICATION_RECOVERY_LIMITS,
+	getUnavailableTargets,
+	hasQuorum,
 	isFullyAccepted,
 	mergeQuorumReports,
 	sanitizeRelayReason,
@@ -51,6 +53,92 @@ export function getPublicationRecoveryRecord(eventId: string) {
 	return recoveryState.records.find(({ event }) => event.id === eventId);
 }
 
+function isExpiredRecord(record: BrowserRecoveryRecord, now = Date.now()): boolean {
+	return now - record.updatedAt > PUBLICATION_RECOVERY_LIMITS.maxAgeMs;
+}
+
+function isUnretryableQuorumSucceeded(record: BrowserRecoveryRecord): boolean {
+	return hasQuorum(record.report) && getUnavailableTargets(record.report).length === 0;
+}
+
+function serializedRecoveryBytes(records: BrowserRecoveryRecord[]): number {
+	return new TextEncoder().encode(JSON.stringify({ version: SCHEMA_VERSION, records })).byteLength;
+}
+
+function fitsRecoveryLimits(records: BrowserRecoveryRecord[]): boolean {
+	return (
+		records.length <= PUBLICATION_RECOVERY_LIMITS.maxRecords &&
+		serializedRecoveryBytes(records) <= PUBLICATION_RECOVERY_LIMITS.maxRecordBytes
+	);
+}
+
+/**
+ * Evict expired, superseded, and oldest unretryable quorum-succeeded notices
+ * before failing closed on the 256 KiB aggregate write gate so a single hostile
+ * relay rejecting writes cannot DoS subsequent publications.
+ */
+function pruneRecordsForCapacity(
+	records: BrowserRecoveryRecord[],
+	protectedEventId?: string,
+	now = Date.now(),
+): BrowserRecoveryRecord[] {
+	// 1. Always drop expired records (except the protected incoming record)
+	let next = records.filter(
+		(record) => record.event.id === protectedEventId || !isExpiredRecord(record, now),
+	);
+	if (fitsRecoveryLimits(next)) return next;
+
+	// 2. Evict superseded records for the same owner/project/environment scope
+	const newestByScope = new Map<string, BrowserRecoveryRecord>();
+	for (const record of next) {
+		if (!record.context.project || !record.context.environment) continue;
+		const scope = `${record.context.ownerPubkey}:${record.context.project}:${record.context.environment}`;
+		const existing = newestByScope.get(scope);
+		if (
+			!existing ||
+			record.event.id === protectedEventId ||
+			(existing.event.id !== protectedEventId && record.updatedAt >= existing.updatedAt)
+		) {
+			newestByScope.set(scope, record);
+		}
+	}
+	const supersededIds = new Set<string>();
+	for (const record of next) {
+		if (record.event.id === protectedEventId) continue;
+		if (!record.context.project || !record.context.environment) continue;
+		const scope = `${record.context.ownerPubkey}:${record.context.project}:${record.context.environment}`;
+		const newest = newestByScope.get(scope);
+		if (newest && newest.event.id !== record.event.id) {
+			supersededIds.add(record.event.id);
+		}
+	}
+	if (supersededIds.size > 0) {
+		// Evict oldest superseded records first until within limits
+		const supersededOrder = next
+			.filter((record) => supersededIds.has(record.event.id))
+			.sort((a, b) => a.updatedAt - b.updatedAt);
+		for (const candidate of supersededOrder) {
+			if (fitsRecoveryLimits(next)) break;
+			next = next.filter((record) => record.event.id !== candidate.event.id);
+		}
+	}
+	if (fitsRecoveryLimits(next)) return next;
+
+	// 3. Evict oldest unretryable quorum-succeeded notices (permanent rejection notices
+	//    where quorum already succeeded and no unavailable relays remain to retry)
+	const unretryableNotices = next
+		.filter(
+			(record) => record.event.id !== protectedEventId && isUnretryableQuorumSucceeded(record),
+		)
+		.sort((a, b) => a.updatedAt - b.updatedAt);
+	for (const notice of unretryableNotices) {
+		if (fitsRecoveryLimits(next)) break;
+		next = next.filter((record) => record.event.id !== notice.event.id);
+	}
+
+	return next;
+}
+
 export function preparePublicationRecovery(
 	event: NostrEvent,
 	relays: string[],
@@ -72,10 +160,11 @@ export function preparePublicationRecovery(
 		createdAt: now,
 		updatedAt: now,
 	});
-	const next = [
-		...recoveryState.records.filter(({ event: existing }) => existing.id !== event.id),
-		record,
-	];
+	const next = pruneRecordsForCapacity(
+		[...recoveryState.records.filter(({ event: existing }) => existing.id !== event.id), record],
+		event.id,
+		now,
+	);
 	persistRecords(next, 'Unable to preserve recovery state before relay publication');
 	return record;
 }
@@ -87,9 +176,24 @@ export function finalizePublicationRecovery(eventId: string, report: QuorumRepor
 		removePublicationRecovery(eventId);
 		return undefined;
 	}
-	const updated = validateRecord({ ...current, report: validatedReport, updatedAt: Date.now() });
+	const now = Date.now();
+	const updated = validateRecord({ ...current, report: validatedReport, updatedAt: now });
+	const candidate = recoveryState.records.map((record) =>
+		record.event.id === eventId ? updated : record,
+	);
+	let next = pruneRecordsForCapacity(candidate, eventId, now);
+	// If this record already succeeded quorum and has no unavailable relays left to retry,
+	// do not let it fail closed against the aggregate 256 KiB storage gate.
+	if (!fitsRecoveryLimits(next) && isUnretryableQuorumSucceeded(updated)) {
+		next = next.filter((record) => record.event.id !== eventId);
+		persistRecords(
+			next,
+			`Remote publication may have succeeded, but browser recovery state could not be updated for event ${eventId}`,
+		);
+		return undefined;
+	}
 	persistRecords(
-		recoveryState.records.map((record) => (record.event.id === eventId ? updated : record)),
+		next,
 		`Remote publication may have succeeded, but browser recovery state could not be updated for event ${eventId}`,
 	);
 	return updated;
@@ -138,9 +242,16 @@ export function restorePublicationRecovery(ownerPubkey: string) {
 		if (envelope.records.length > PUBLICATION_RECOVERY_LIMITS.maxRecords) {
 			throw new Error('Too many recovery records');
 		}
-		const records = envelope.records
-			.map(validateRecord)
-			.filter((record) => record.context.ownerPubkey === ownerPubkey);
+		const now = Date.now();
+		const records = pruneRecordsForCapacity(
+			envelope.records
+				.map((entry) => validateRecord(entry, { allowExpired: true, now }))
+				.filter(
+					(record) => record.context.ownerPubkey === ownerPubkey && !isExpiredRecord(record, now),
+				),
+			undefined,
+			now,
+		);
 		recoveryState = {
 			records,
 			retryingEventIds: new Set(),
@@ -216,7 +327,11 @@ function persistRecords(records: BrowserRecoveryRecord[], errorMessage: string) 
 	}
 }
 
-function validateRecord(value: unknown): BrowserRecoveryRecord {
+function validateRecord(
+	value: unknown,
+	options: { allowExpired?: boolean; now?: number } = {},
+): BrowserRecoveryRecord {
+	const now = options.now ?? Date.now();
 	const record = requireObject(value, 'Recovery record');
 	assertAllowedKeys(record, ['version', 'event', 'context', 'report', 'createdAt', 'updatedAt']);
 	if (record.version !== SCHEMA_VERSION) throw new Error('Unsupported recovery record');
@@ -230,9 +345,9 @@ function validateRecord(value: unknown): BrowserRecoveryRecord {
 		!Number.isSafeInteger(record.updatedAt) ||
 		record.createdAt <= 0 ||
 		record.updatedAt < record.createdAt ||
-		record.createdAt > Date.now() + 60_000 ||
-		record.updatedAt > Date.now() + 60_000 ||
-		Date.now() - record.updatedAt > PUBLICATION_RECOVERY_LIMITS.maxAgeMs
+		record.createdAt > now + 60_000 ||
+		record.updatedAt > now + 60_000 ||
+		(!options.allowExpired && now - record.updatedAt > PUBLICATION_RECOVERY_LIMITS.maxAgeMs)
 	) {
 		throw new Error('Invalid recovery timestamps');
 	}

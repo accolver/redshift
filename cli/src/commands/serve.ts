@@ -275,6 +275,127 @@ const FALLBACK_HTML = `<!DOCTYPE html>
 </body>
 </html>`;
 
+async function loadCurrentRelays(): Promise<string[]> {
+	try {
+		return await getRelays();
+	} catch {
+		return [...DEFAULT_RELAYS];
+	}
+}
+
+async function loadCurrentDisplayNpub(): Promise<string> {
+	const auth = await tryAuth();
+	if (!auth) return 'Not logged in';
+	try {
+		return auth.npub;
+	} finally {
+		auth.privateKey.fill(0);
+	}
+}
+
+export interface ServeHandlerDependencies {
+	host: string;
+	port: number;
+	version: string;
+	hasEmbeds: boolean;
+	getCurrentRelays?: () => Promise<string[]>;
+	getCurrentNpub?: () => Promise<string>;
+}
+
+export function createServeFetchHandler(deps: ServeHandlerDependencies) {
+	const { host, port, version, hasEmbeds } = deps;
+	const address = `http://${host}:${port}`;
+	const getCurrentRelays = deps.getCurrentRelays ?? loadCurrentRelays;
+	const getCurrentNpub = deps.getCurrentNpub ?? loadCurrentDisplayNpub;
+
+	return async function fetch(req: Request): Promise<Response> {
+		const url = new URL(req.url);
+		const path = url.pathname;
+		const relays = await getCurrentRelays();
+
+		// SECURITY: Reject requests from disallowed origins (CORS restriction)
+		if (!isAllowedOrigin(req, host, port)) {
+			const blockedHeaders = new Headers();
+			addSecurityHeaders(blockedHeaders, true, undefined, relays);
+			return new Response('Forbidden', { status: 403, headers: blockedHeaders });
+		}
+
+		// API endpoints
+		if (path === '/api/info') {
+			const npub = await getCurrentNpub();
+			const responseHeaders = new Headers({ 'Content-Type': 'application/json' });
+			addSecurityHeaders(responseHeaders, true, undefined, relays);
+			return new Response(
+				JSON.stringify({
+					// SECURITY: Redact npub to prevent full public key exposure
+					// on this unauthenticated endpoint
+					npub: redactNpub(npub),
+					address,
+					version,
+					embedded: hasEmbeds,
+				}),
+				{ headers: responseHeaders },
+			);
+		}
+
+		if (path === '/api/health') {
+			const responseHeaders = new Headers({ 'Content-Type': 'application/json' });
+			addSecurityHeaders(responseHeaders, true, undefined, relays);
+			return new Response(JSON.stringify({ status: 'ok' }), { headers: responseHeaders });
+		}
+
+		if (path === '/api/config') {
+			const responseHeaders = new Headers({ 'Content-Type': 'application/json' });
+			addSecurityHeaders(responseHeaders, true, undefined, relays);
+			return new Response(JSON.stringify({ relays }), { headers: responseHeaders });
+		}
+
+		// If we have embedded files, serve them
+		if (hasEmbeds) {
+			// Try to find the file
+			let file = getEmbeddedFile(path);
+
+			// For SPA routing: if not found and not an asset, serve index.html
+			if (!file && !path.includes('.')) {
+				file = getEmbeddedFile('/');
+			}
+
+			if (file) {
+				const decodedContent = decodeContent(file);
+				let content: Uint8Array | string = decodedContent;
+				const responseHeaders = new Headers({
+					'Content-Type': file.contentType,
+					'Cache-Control': path.includes('/_app/immutable/')
+						? 'public, max-age=31536000, immutable'
+						: 'public, max-age=0, must-revalidate',
+				});
+				if (file.contentType.startsWith('text/html')) {
+					content = prepareHtmlResponse(
+						new TextDecoder().decode(decodedContent),
+						responseHeaders,
+						relays,
+					);
+				} else {
+					addSecurityHeaders(responseHeaders, false, undefined, relays);
+				}
+				return new Response(content, { headers: responseHeaders });
+			}
+
+			// 404 for missing files
+			const notFoundHeaders = new Headers();
+			addSecurityHeaders(notFoundHeaders, false, undefined, relays);
+			return new Response('Not Found', { status: 404, headers: notFoundHeaders });
+		}
+
+		// Fallback: serve placeholder HTML
+		const fallbackHeaders = new Headers({
+			'Content-Type': 'text/html; charset=utf-8',
+		});
+		const fallbackHtml = prepareHtmlResponse(FALLBACK_HTML, fallbackHeaders, relays);
+		return new Response(fallbackHtml, { headers: fallbackHeaders });
+	};
+}
+
 /**
  * Execute the serve command.
  * Starts a local web server for the admin UI.
@@ -285,18 +406,14 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	const port = options.port || 3000;
 	const host = options.host || '127.0.0.1';
 
-	// Get auth info for display (optional for serve)
-	let npub = 'Not logged in';
-	const auth = await tryAuth();
-	if (auth) {
-		npub = auth.npub;
-	} else {
+	// Check auth info at startup for operator warning only; /api/info reloads dynamically.
+	const initialNpub = await loadCurrentDisplayNpub();
+	if (initialNpub === 'Not logged in') {
 		console.log('Warning: Not logged in. Some features may be unavailable.');
 	}
 
 	const address = `http://${host}:${port}`;
 	const hasEmbeds = hasEmbeddedFiles();
-	const relays = await getRelays();
 
 	console.log('Starting Redshift Admin Server...');
 	if (hasEmbeds) {
@@ -309,91 +426,12 @@ export async function serveCommand(options: ServeOptions): Promise<void> {
 	const server = Bun.serve({
 		port,
 		hostname: host,
-
-		fetch(req) {
-			const url = new URL(req.url);
-			const path = url.pathname;
-
-			// SECURITY: Reject requests from disallowed origins (CORS restriction)
-			if (!isAllowedOrigin(req, host, port)) {
-				const blockedHeaders = new Headers();
-				addSecurityHeaders(blockedHeaders, true, undefined, relays);
-				return new Response('Forbidden', { status: 403, headers: blockedHeaders });
-			}
-
-			// API endpoints
-			if (path === '/api/info') {
-				const responseHeaders = new Headers({ 'Content-Type': 'application/json' });
-				addSecurityHeaders(responseHeaders, true, undefined, relays);
-				return new Response(
-					JSON.stringify({
-						// SECURITY: Redact npub to prevent full public key exposure
-						// on this unauthenticated endpoint
-						npub: redactNpub(npub),
-						address,
-						version: VERSION,
-						embedded: hasEmbeds,
-					}),
-					{ headers: responseHeaders },
-				);
-			}
-
-			if (path === '/api/health') {
-				const responseHeaders = new Headers({ 'Content-Type': 'application/json' });
-				addSecurityHeaders(responseHeaders, true, undefined, relays);
-				return new Response(JSON.stringify({ status: 'ok' }), { headers: responseHeaders });
-			}
-
-			if (path === '/api/config') {
-				const responseHeaders = new Headers({ 'Content-Type': 'application/json' });
-				addSecurityHeaders(responseHeaders, true, undefined, relays);
-				return new Response(JSON.stringify({ relays }), { headers: responseHeaders });
-			}
-
-			// If we have embedded files, serve them
-			if (hasEmbeds) {
-				// Try to find the file
-				let file = getEmbeddedFile(path);
-
-				// For SPA routing: if not found and not an asset, serve index.html
-				if (!file && !path.includes('.')) {
-					file = getEmbeddedFile('/');
-				}
-
-				if (file) {
-					const decodedContent = decodeContent(file);
-					let content: Uint8Array | string = decodedContent;
-					const responseHeaders = new Headers({
-						'Content-Type': file.contentType,
-						'Cache-Control': path.includes('/_app/immutable/')
-							? 'public, max-age=31536000, immutable'
-							: 'public, max-age=0, must-revalidate',
-					});
-					if (file.contentType.startsWith('text/html')) {
-						content = prepareHtmlResponse(
-							new TextDecoder().decode(decodedContent),
-							responseHeaders,
-							relays,
-						);
-					} else {
-						addSecurityHeaders(responseHeaders, false, undefined, relays);
-					}
-					return new Response(content, { headers: responseHeaders });
-				}
-
-				// 404 for missing files
-				const notFoundHeaders = new Headers();
-				addSecurityHeaders(notFoundHeaders, false, undefined, relays);
-				return new Response('Not Found', { status: 404, headers: notFoundHeaders });
-			}
-
-			// Fallback: serve placeholder HTML
-			const fallbackHeaders = new Headers({
-				'Content-Type': 'text/html; charset=utf-8',
-			});
-			const fallbackHtml = prepareHtmlResponse(FALLBACK_HTML, fallbackHeaders, relays);
-			return new Response(fallbackHtml, { headers: fallbackHeaders });
-		},
+		fetch: createServeFetchHandler({
+			host,
+			port,
+			version: VERSION,
+			hasEmbeds,
+		}),
 	});
 
 	console.log(`  Local:   ${address}`);
